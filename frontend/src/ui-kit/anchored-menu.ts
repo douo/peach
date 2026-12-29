@@ -23,6 +23,9 @@ if(!peachGlobal.__peachMenuCloser){
     const target=event.target as Node|null;
     if(openedMenu.menu.contains(target)||openedMenu.toggle.contains(target))return;
     if(openedMenu.mount.contains(target)&&!(target instanceof Element&&target.closest(clickable)))return;
+    if(target instanceof Element&&target.closest('.video-js,media-container')){
+      document.documentElement.dataset.peachMenuDismissedAt=String(Date.now());
+    }
     openedMenu.setOpen(false)},true);
 }
 export function closeAnchoredMenu(): void {if(openedMenu)openedMenu.setOpen(false)}

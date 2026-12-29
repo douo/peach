@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import threading
 import time
@@ -12,9 +13,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from .smb_media import input_url
 
+from . import nas_mode
 from .ffmpeg import FFmpegResolver
 from .hardware_transcode import QUALITY_BITRATES, HardwareTranscoder, software_video_output
-from .mp4index import composition_offsets_present
+from .mp4index import composition_offsets_present, fast_mp4_profile
 
 
 BROWSER_NATIVE_SUFFIXES = frozenset({".mp4", ".m4v", ".webm", ".ogv", ".ogg"})
@@ -162,6 +164,73 @@ class TranscodeService:
         #: 探测失败的文件到冷却结束的时刻（`time.monotonic()`），键同上。
         self._failed_probes: dict[tuple[str, int, int], float] = {}
         self._probing: dict[tuple[str, int, int], threading.Lock] = {}
+        self._profile_db_path = (state_root or self.cache_root.parent) / "media-profiles.sqlite"
+        self._profile_db_ready = False
+
+    def _open_profile_db(self) -> sqlite3.Connection | None:
+        try:
+            self._profile_db_path.parent.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(str(self._profile_db_path), timeout=2.0)
+            if not self._profile_db_ready:
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS media_profile_cache ("
+                    "path TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,"
+                    "video_codec TEXT NOT NULL, pixel_format TEXT NOT NULL, audio_codec TEXT NOT NULL,"
+                    "duration REAL NOT NULL, decode_order_timestamps INTEGER NOT NULL, codec_tag TEXT NOT NULL,"
+                    "updated_at REAL NOT NULL,"
+                    "PRIMARY KEY (path, size, mtime_ns))"
+                )
+                con.commit()
+                self._profile_db_ready = True
+            return con
+        except OSError:
+            return None
+        except sqlite3.Error:
+            return None
+
+    def _load_disk_profile(self, key: tuple[str, int, int]) -> _MediaProfile | None:
+        con = self._open_profile_db()
+        if con is None:
+            return None
+        try:
+            row = con.execute(
+                "SELECT video_codec, pixel_format, audio_codec, duration, decode_order_timestamps, codec_tag "
+                "FROM media_profile_cache WHERE path=? AND size=? AND mtime_ns=?",
+                key,
+            ).fetchone()
+            if not row:
+                return None
+            return _MediaProfile(
+                video_codec=str(row[0]),
+                pixel_format=str(row[1]),
+                audio_codec=str(row[2]),
+                duration=float(row[3]),
+                decode_order_timestamps=bool(row[4]) and not nas_mode.allow_direct_no_ctts(),
+                codec_tag=str(row[5]),
+            )
+        except sqlite3.Error:
+            return None
+        finally:
+            con.close()
+
+    def _save_disk_profile(self, key: tuple[str, int, int], profile: _MediaProfile) -> None:
+        con = self._open_profile_db()
+        if con is None:
+            return
+        try:
+            con.execute(
+                "INSERT OR REPLACE INTO media_profile_cache("
+                "path, size, mtime_ns, video_codec, pixel_format, audio_codec, duration, "
+                "decode_order_timestamps, codec_tag, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (*key, profile.video_codec, profile.pixel_format, profile.audio_codec,
+                 profile.duration, int(profile.decode_order_timestamps), profile.codec_tag, time.time()),
+            )
+            con.commit()
+        except sqlite3.Error:
+            pass
+        finally:
+            con.close()
 
     @staticmethod
     def needs_transcode(source: Path) -> bool:
@@ -294,8 +363,12 @@ class TranscodeService:
                 if (known := self._known_profile(key)) is not _UNKNOWN:
                     return known
             try:
-                profile = self._probe(source, session, registry,
-                                      time.monotonic() + PROBE_TIMEOUT_SECONDS)
+                profile = self._load_disk_profile(key)
+                if profile is None:
+                    profile = self._probe(source, session, registry,
+                                          time.monotonic() + PROBE_TIMEOUT_SECONDS)
+                    if profile is not None:
+                        self._save_disk_profile(key, profile)
                 with self._locks_guard:
                     if profile is None:
                         _remember(self._failed_probes, key, time.monotonic() + PROBE_FAILURE_SECONDS)
@@ -506,6 +579,10 @@ class TranscodeService:
     def _probe(
         self, source: Path, session: str, registry, deadline: float,
     ) -> _MediaProfile | None:
+        if source.suffix.lower() in {".mp4", ".m4v"}:
+            fast = fast_mp4_profile(source, need_ctts_check=not nas_mode.allow_direct_no_ctts())
+            if fast is not None:
+                return _MediaProfile(*fast)
         choice = self.resolver.ffprobe()
         if choice is None:
             return None
@@ -577,7 +654,7 @@ class TranscodeService:
         判据放在探测里做一次，结论跟 profile 一起缓存：`moov` 动辄几 MB，每个分片请求
         都读一遍等于把挂载网盘反复拉一遍。
         """
-        if source.suffix.lower() not in {".mp4", ".m4v"}:
+        if source.suffix.lower() not in {".mp4", ".m4v"} or nas_mode.allow_direct_no_ctts():
             return False
         try:
             reorder_depth = int(video.get("has_b_frames") or 0)

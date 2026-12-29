@@ -455,7 +455,12 @@ export function mountPlayerQualityControl(
     ));
   const outside = (event: Event) => {
     const target = event.target;
-    if (target instanceof Element && !target.closest('[data-peach-feedback]') && !keepsMenuOpen(target)) close();
+    if (isOpen() && target instanceof Element && !target.closest('[data-peach-feedback]') && !keepsMenuOpen(target)) {
+      if (target.closest('.video-js,media-container')) {
+        document.documentElement.dataset.peachMenuDismissedAt = String(Date.now());
+      }
+      close();
+    }
   };
   document.addEventListener('pointerdown', outside);
   root.addEventListener('focusout', (event) => {
@@ -794,8 +799,8 @@ export function mountPlayerSubtitles(player: VjsPlayer, assetId: number): void {
   };
   (api(`/api/assets/${assetId}/subtitles`) as Promise<{ subtitles?: TrackPayload[] } | null>)
     .then((payload) => {
-      if (!player || player.isDisposed()) return;
-      const video = player.el().querySelector<HTMLVideoElement>('video');
+      if (!player || player.isDisposed?.()) return;
+      const video = player.el?.()?.querySelector<HTMLVideoElement>('video') ?? null;
       (payload?.subtitles || []).filter((track) => track.playable).forEach((track) => {
         if (video && track.raw_src && (track.format === 'ass' || track.format === 'ssa')) {
           registerAssTrack(video, {

@@ -8,6 +8,7 @@ import math
 import os
 import subprocess
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -44,6 +45,11 @@ SESSION_PLAN_LIMIT = 64
 CODEC_CACHE_LIMIT = 256
 PROBE_TIMEOUT_SECONDS = 20
 GENERATION_TIMEOUT_SECONDS = 120
+#: RealAudio 等交织超块音频或 RM/RMVB 封装不支持按 6s 随机输入 seek，须顺序解码音频避免错位爆音。
+UNSEEKABLE_AUDIO_CODECS = frozenset({"cook", "sipr", "atrc", "ra_288", "ra_144", "ralf"})
+UNSEEKABLE_AUDIO_SUFFIXES = frozenset({".rm", ".rmvb"})
+SEQ_PRODUCER_IDLE_SECONDS = 45.0
+SEQ_LOOKAHEAD_SEGMENTS = 15
 logger = logging.getLogger(__name__)
 
 
@@ -63,25 +69,34 @@ def _first_video_pts(ffprobe: Path, source: Path) -> float:
     return timestamp
 
 
-def _probe_video_stream(ffprobe: Path, source: Path) -> tuple[str, str]:
-    """问 ffprobe 要第一条视频流的 (codec_name, pix_fmt)。问不出来返回空串，调用方按软件解码处理。"""
-    command = (str(ffprobe), "-v", "error", "-select_streams", "v:0", "-show_entries",
-               "stream=codec_name,pix_fmt", "-of", "json", input_url(source))
+def _probe_media_stream(ffprobe: Path, source: Path) -> tuple[str, str, str]:
+    """一次 ffprobe 返回 (video_codec, pix_fmt, audio_codec)。问不出来返回空串。"""
+    command = (str(ffprobe), "-v", "error", "-show_entries",
+               "stream=codec_type,codec_name,pix_fmt", "-of", "json", input_url(source))
     try:
         result = subprocess.run(command, capture_output=True, timeout=PROBE_TIMEOUT_SECONDS,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     except (OSError, subprocess.SubprocessError):
-        return "", ""
+        return "", "", ""
     if result.returncode != 0:
-        return "", ""
+        return "", "", ""
     try:
         streams = json.loads(result.stdout.decode("utf-8", "replace")).get("streams") or []
     except (ValueError, AttributeError):
-        return "", ""
-    if not streams:
-        return "", ""
-    stream = streams[0] or {}
-    return str(stream.get("codec_name") or "").strip().lower(), str(stream.get("pix_fmt") or "").strip().lower()
+        return "", "", ""
+    video = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"), None) or {}
+    audio = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"), None) or {}
+    return (
+        str(video.get("codec_name") or "").strip().lower(),
+        str(video.get("pix_fmt") or "").strip().lower(),
+        str(audio.get("codec_name") or "").strip().lower(),
+    )
+
+
+def _probe_video_stream(ffprobe: Path, source: Path) -> tuple[str, str]:
+    """问 ffprobe 要第一条视频流的 (codec_name, pix_fmt)。问不出来返回空串，调用方按软件解码处理。"""
+    vcodec, pix_fmt, _acodec = _probe_media_stream(ffprobe, source)
+    return vcodec, pix_fmt
 
 
 def _probe_video_codec(ffprobe: Path, source: Path) -> str:
@@ -163,6 +178,54 @@ class _Generation:
     task: asyncio.Task[Path] | None = None
 
 
+@dataclass
+class _SeqProducer:
+    target_dir: Path
+    process: asyncio.subprocess.Process
+    last_touch: float = field(default_factory=time.monotonic)
+    waiters: int = 0
+    watcher: asyncio.Task[None] | None = None
+    stderr_tail: str = ""
+    finished: bool = False
+    returncode: int | None = None
+
+    def head_index(self) -> int:
+        best = -1
+        try:
+            for item in self.target_dir.iterdir():
+                if item.suffix == ".ts" and item.stem.isdigit() and item.stat().st_size > 0:
+                    idx = int(item.stem)
+                    if idx > best:
+                        best = idx
+        except OSError:
+            pass
+        return best
+
+    def stop(self) -> None:
+        _kill_process(self.process)
+
+
+def _strip_fast_decode_flags(before_input: tuple[str, ...] | list[str]) -> list[str]:
+    """顺序/交织音频转码去掉可能影响老解码器的 -skip_loop_filter / -flags2 fast，保留硬编设备与线程参数。"""
+    cleaned: list[str] = []
+    skip_next = False
+    for token in before_input:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in ("-skip_loop_filter", "-flags2"):
+            skip_next = True
+            continue
+        cleaned.append(token)
+    return cleaned
+
+
+def _aac_encode_args() -> list[str]:
+    if nas_mode.vaapi_fast_sw_decode():
+        return ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "160k"]
+    return ["-c:a", "aac", "-b:a", "160k"]
+
+
 class HlsSegmentService:
     """按关键帧边界 remux 单个时间段，输出可缓存的 MPEG-TS。"""
 
@@ -192,6 +255,7 @@ class HlsSegmentService:
         # 同一分片常被并发请求：播放器预取、重连、多设备同看都会撞上同一个目标文件。
         # 同目标只放一个生成者，后到者等它完事后直接用缓存，不再各起一个 FFmpeg 重读网盘。
         self._generation_locks: dict[Path, _Generation] = {}
+        self._seq_producers: dict[Path, _SeqProducer] = {}
         # 淘汰要把缓存目录整个列一遍：按新写入的字节攒够一截才跑一次，放在线程里，同一时刻只跑一次。
         self._written_since_evict = 0
         self._evicting = False
@@ -211,29 +275,44 @@ class HlsSegmentService:
             return (str(source), 0, 0)
         return (str(source), stat.st_size, int(stat.st_mtime))
 
-    async def video_stream(self, source: Path) -> tuple[str, str]:
-        """片源的 (codec_name, pix_fmt)；探测不到返回 ('', '')。按 (路径, 大小, mtime) 缓存。"""
+    async def media_stream(self, source: Path) -> tuple[str, str, str]:
+        """片源的 (video_codec, pix_fmt, audio_codec)；按 (路径, 大小, mtime) 缓存。"""
         key = await asyncio.to_thread(self.fingerprint, source)
         cached = self._codecs.get(key)
         if cached is not None:
             self._codecs.move_to_end(key)
-            return cached if isinstance(cached, tuple) else (str(cached), "")
+            if isinstance(cached, tuple):
+                if len(cached) == 3:
+                    return cached
+                if len(cached) == 2:
+                    return (cached[0], cached[1], "")
+            return (str(cached), "", "")
         choice = self.resolver.ffprobe()
         if choice:
             if _probe_video_codec is not _DEFAULT_PROBE_VIDEO_CODEC:
-                info = (await asyncio.to_thread(_probe_video_codec, choice.path, source), "")
+                info = (await asyncio.to_thread(_probe_video_codec, choice.path, source), "", "")
             else:
-                info = await asyncio.to_thread(_probe_video_stream, choice.path, source)
+                info = await asyncio.to_thread(_probe_media_stream, choice.path, source)
         else:
-            info = ("", "")
+            info = ("", "", "")
         while len(self._codecs) >= CODEC_CACHE_LIMIT:
             self._codecs.popitem(last=False)
         self._codecs[key] = info
         return info
 
+    async def video_stream(self, source: Path) -> tuple[str, str]:
+        """片源的 (codec_name, pix_fmt)；探测不到返回 ('', '')。按 (路径, 大小, mtime) 缓存。"""
+        vcodec, pix_fmt, _acodec = await self.media_stream(source)
+        return vcodec, pix_fmt
+
     async def video_codec(self, source: Path) -> str:
         """片源的视频编码名；探测不到返回空串。"""
-        return (await self.video_stream(source))[0]
+        return (await self.media_stream(source))[0]
+
+    @staticmethod
+    def _needs_sequential_audio(source: Path, audio_codec: str) -> bool:
+        return (audio_codec in UNSEEKABLE_AUDIO_CODECS
+                or source.suffix.lower() in UNSEEKABLE_AUDIO_SUFFIXES)
 
     def plan(self, source: Path, duration: float, *, stat=None) -> list[tuple[float, float]] | None:
         """返回分片计划；读不到关键帧就返回 None，由调用方回退标准 Range。"""
@@ -251,17 +330,22 @@ class HlsSegmentService:
         return result or None
 
     def cached_path(self, source: Path, asset_id: int, index: int, *, transcode: bool = False,
-                    max_height: int = 0, audio_transcode: bool = False) -> Path:
+                    max_height: int = 0, audio_transcode: bool = False,
+                    sequential_audio: bool = False) -> Path:
         _, size, mtime = self.fingerprint(source)
         # 版本号跟着转码命令走：命令一变，磁盘上按另一套命令转出来的片段就得失效，
         # 否则换了解码器，播放器拿到的仍是缓存里那些绿帧。
         # v3：QSV 全硬件链等后端改了命令却没换目录，v2 目录里的旧片段与新片段可能出自不同编码器，
         # 同一次播放混着放会在片段交界处换参数集；升级后旧目录不再命中，按需重转、按容量淘汰。
+        # v4-seq：RealAudio 等不可安全随机输入 seek 的音轨走连续顺序 HLS 或顺序音频提取，与旧 v3 隔离。
         # 画质上限同理：原画不带后缀，换一档就是另一套片段。
         # 只转音轨与 MKV 码流复制各用一套目录：命令、切点与视频重编码那套都不同。
         quality = f"-{max_height}p" if max_height in QUALITY_BITRATES else ""
-        flavor = (f'-h264-v3{quality}' if transcode else '-aac-v2' if audio_transcode
-                  else '-mkv-v1' if source.suffix.lower() == '.mkv' else '')
+        if transcode and sequential_audio:
+            flavor = f"-h264-v4-seq{quality}"
+        else:
+            flavor = (f'-h264-v3{quality}' if transcode else '-aac-v2' if audio_transcode
+                      else '-mkv-v1' if source.suffix.lower() == '.mkv' else '')
         return self.work_root / str(asset_id) / f"{size}-{mtime}-{self.segment_seconds}{flavor}" / f"{index}.ts"
 
     def conversion_plan(self, duration: float) -> list[tuple[float, float]]:
@@ -319,7 +403,7 @@ class HlsSegmentService:
 
     def _cached_target(self, source: Path, asset_id: int, index: int,
                        transcode: bool, audio_transcode: bool = False,
-                       max_height: int | None = None) -> tuple[Path, bool, int]:
+                       max_height: int | None = None, sequential_audio: bool = False) -> tuple[Path, bool, int]:
         """分片缓存的位置、是否已有，以及这一段按哪一档画质上限编码；命中即续期。
 
         画质上限只在这里读一次，缓存位置和编码命令用同一个值：中途改了设置，也不会把新一档的
@@ -328,6 +412,7 @@ class HlsSegmentService:
         if max_height is None:
             max_height = self.hardware.max_height() if transcode else 0
         target = self.cached_path(source, asset_id, index, transcode=transcode, max_height=max_height,
+                                  sequential_audio=sequential_audio,
                                   **({"audio_transcode": True} if audio_transcode and not transcode else {}))
         if target.is_file() and target.stat().st_size:
             os.utime(target, None)      # 命中即续期，淘汰按最后访问时间
@@ -348,17 +433,29 @@ class HlsSegmentService:
         audio_transcode: bool = False,
     ) -> Path:
         # 缓存位置要 stat 片源：网盘忙时一次 stat 能卡几秒，放在事件循环上会停住整个服务的发送。
-        # 当配置了 PEACH_SW_DECODE_MAX_HEIGHT（如 J1900 软解 10-bit HEVC 降 720p）时，先查缓存的 codec/pix_fmt 定档。
-        codec = pix_fmt = ""
+        # 当需要转码时探测 (video_codec, pix_fmt, audio_codec)，同时判断画质上限与 RealAudio 顺序模式。
+        codec = pix_fmt = audio_codec = ""
         explicit_max: int | None = None
-        if transcode and nas_mode.sw_decode_max_height():
-            codec, pix_fmt = await self.video_stream(source)
-            explicit_max = self._effective_max_height(True, codec, pix_fmt)
+        sequential_audio = False
+        if transcode:
+            codec, pix_fmt, audio_codec = await self.media_stream(source)
+            sequential_audio = self._needs_sequential_audio(source, audio_codec)
+            if nas_mode.sw_decode_max_height():
+                explicit_max = self._effective_max_height(True, codec, pix_fmt)
         target, hit, max_height = await asyncio.to_thread(
             self._cached_target, source, asset_id, index, transcode,
-            audio_transcode=audio_transcode, max_height=explicit_max)
+            audio_transcode=audio_transcode, max_height=explicit_max,
+            sequential_audio=sequential_audio)
         if hit:
+            if sequential_audio and target.parent in self._seq_producers:
+                self._seq_producers[target.parent].last_touch = time.monotonic()
             return target
+        if transcode and sequential_audio:
+            return await self._generate_sequential_audio(
+                source, start, duration, target=target, index=index,
+                session=session, registry=registry, codec=codec, pix_fmt=pix_fmt,
+                max_height=max_height,
+            )
         consumer = asyncio.current_task()
         if consumer is None or not registry.register(session, consumer):
             raise SegmentCancelled(session)
@@ -519,7 +616,7 @@ class HlsSegmentService:
                      prefix + window + mapping + codecs + ["-copyts", "-avoid_negative_ts", "disabled",
                                                           "-mpegts_copyts", "1"] + mux + [str(out)])]
         window = ["-ss", f"{start:.3f}", "-i", input_url(source), "-t", f"{duration:.3f}"]
-        audio = ["-c:a", "aac", "-b:a", "160k", "-output_ts_offset", f"{start:.3f}"]
+        audio = [*_aac_encode_args(), "-output_ts_offset", f"{start:.3f}"]
         attempts = []
         for encoder in self.hardware.encoders(ffmpeg):
             for attempt in encoder.attempts(codec, max_height, pix_fmt=pix_fmt):
@@ -533,6 +630,205 @@ class HlsSegmentService:
                              + software + audio + mux + [str(out)]))
         attempts.append(("libx264", lambda out: prefix + window + mapping + software + audio + mux + [str(out)]))
         return attempts
+
+    def _sequential_hls_command(self, ffmpeg: Path, source: Path, target_dir: Path,
+                                codec: str, max_height: int, pix_fmt: str) -> list[str]:
+        """构造单进程连续顺序 HLS 命令（零随机 -ss seek，消除 RealAudio cook 交织超块错乱与段间音轨重叠）。"""
+        prefix = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+        before_input: list[str] = []
+        video_output: list[str] = list(software_video_output(max_height, threads="2"))
+        for encoder in self.hardware.encoders(ffmpeg):
+            atts = encoder.attempts(codec, max_height, pix_fmt=pix_fmt)
+            if atts:
+                before_input = _strip_fast_decode_flags(atts[0].before_input)
+                video_output = list(atts[0].output)
+                break
+        seg_sec = self.segment_seconds
+        return (
+            prefix + before_input
+            + ["-i", input_url(source), "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
+            + video_output
+            + ["-force_key_frames", f"expr:gte(t,n_forced*{seg_sec})"]
+            + _aac_encode_args()
+            + ["-muxdelay", "0", "-muxpreload", "0",
+               "-f", "hls", "-hls_time", str(seg_sec), "-hls_list_size", "0",
+               "-hls_flags", "temp_file",
+               "-hls_segment_filename", str(target_dir / "%d.ts"),
+               str(target_dir / "_seq.m3u8")]
+        )
+
+    def _accurate_audio_attempts(self, ffmpeg: Path, source: Path, start: float, duration: float,
+                                 codec: str, max_height: int, pix_fmt: str):
+        """远距离跳转兜底：视频快 seek + 音频从头顺序解码并用 atrim 精准截取，确保任意拖动点音频不乱。"""
+        prefix = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+        src_url = input_url(source)
+        inputs = [
+            "-ss", f"{start:.3f}", "-i", src_url,
+            "-vn", "-sn", "-dn", "-i", src_url,
+            "-t", f"{duration:.3f}",
+        ]
+        mapping = ["-map", "0:v:0", "-map", "1:a:0?", "-sn", "-dn"]
+        audio = [
+            "-af", f"atrim=start={start:.3f}:duration={duration:.3f},asetpts=PTS-STARTPTS",
+            *_aac_encode_args(),
+            "-output_ts_offset", f"{start:.3f}",
+        ]
+        mux = ["-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts"]
+        attempts = []
+        for encoder in self.hardware.encoders(ffmpeg):
+            for attempt in encoder.attempts(codec, max_height, pix_fmt=pix_fmt):
+                before = _strip_fast_decode_flags(attempt.before_input)
+                attempts.append((f"seq-audio-{attempt.name}", lambda out, b=before, o=attempt.output:
+                                 prefix + b + inputs + mapping + list(o) + audio + mux + [str(out)]))
+        software = list(software_video_output(max_height, threads="2"))
+        attempts.append(("seq-audio-libx264", lambda out:
+                         prefix + inputs + mapping + software + audio + mux + [str(out)]))
+        return attempts
+
+    async def _ensure_seq_producer(self, ffmpeg: Path, source: Path, target_dir: Path,
+                                   codec: str, max_height: int, pix_fmt: str) -> _SeqProducer:
+        existing = self._seq_producers.get(target_dir)
+        if existing is not None and not existing.finished and existing.process.returncode is None:
+            existing.last_touch = time.monotonic()
+            return existing
+        # 同一时刻仅保留一个活跃的顺序生产者，切换影片时自动释放旧进程避免低功耗 NAS 多路抢核。
+        for other_dir, other in list(self._seq_producers.items()):
+            if other_dir != target_dir:
+                other.stop()
+                self._seq_producers.pop(other_dir, None)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        cmd = await asyncio.to_thread(
+            self._sequential_hls_command, ffmpeg, source, target_dir, codec, max_height, pix_fmt
+        )
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=creationflags,
+        )
+        producer = _SeqProducer(target_dir=target_dir, process=proc)
+        self._seq_producers[target_dir] = producer
+
+        async def _watch() -> None:
+            comm = asyncio.create_task(proc.communicate())
+            try:
+                while not comm.done():
+                    await asyncio.wait((comm,), timeout=5.0)
+                    if not comm.done() and producer.waiters == 0 and (
+                        time.monotonic() - producer.last_touch > SEQ_PRODUCER_IDLE_SECONDS
+                    ):
+                        logger.info("Stopping idle sequential HLS producer for %s", target_dir.name)
+                        producer.stop()
+                        break
+                _, stderr = await comm
+                producer.stderr_tail = (stderr or b"").decode("utf-8", "replace")[-1000:]
+                producer.returncode = proc.returncode
+            except asyncio.CancelledError:
+                producer.stop()
+                await _wait_for_tasks(comm)
+                raise
+            finally:
+                producer.finished = True
+                if self._seq_producers.get(target_dir) is producer:
+                    self._seq_producers.pop(target_dir, None)
+
+        producer.watcher = asyncio.create_task(_watch())
+        return producer
+
+    async def _generate_sequential_audio(
+        self, source: Path, start: float, duration: float, *,
+        target: Path, index: int, session: str, registry: StreamSessionRegistry,
+        codec: str, pix_fmt: str, max_height: int,
+    ) -> Path:
+        choice = self.resolver.ffmpeg()
+        if choice is None:
+            raise SegmentUnavailable("ffmpeg unavailable")
+        if registry.is_cancelled(session):
+            raise SegmentCancelled(session)
+        target_dir = target.parent
+        existing_producer = self._seq_producers.get(target_dir)
+        head = existing_producer.head_index() if existing_producer is not None else -1
+        # 正常从头播放或小幅向前跳转：走单进程连续 HLS 生产者（零 broken seek、零段间重叠、~1s/段）
+        if index <= max(head, 0) + SEQ_LOOKAHEAD_SEGMENTS:
+            producer = await self._ensure_seq_producer(
+                choice.path, source, target_dir, codec, max_height, pix_fmt
+            )
+            producer.waiters += 1
+            deadline = time.monotonic() + GENERATION_TIMEOUT_SECONDS
+            try:
+                while True:
+                    producer.last_touch = time.monotonic()
+                    if target.is_file() and target.stat().st_size > 0:
+                        os.utime(target, None)
+                        await self._evict_after(target.stat().st_size)
+                        return target
+                    if registry.is_cancelled(session):
+                        raise SegmentCancelled(session)
+                    if producer.finished:
+                        if target.is_file() and target.stat().st_size > 0:
+                            return target
+                        raise SegmentUnavailable(
+                            f"sequential HLS ended before segment {index}: rc={producer.returncode} {producer.stderr_tail}"
+                        )
+                    if time.monotonic() >= deadline:
+                        raise SegmentUnavailable(f"sequential HLS timed out waiting for segment {index}")
+                    await asyncio.sleep(0.1)
+            finally:
+                producer.waiters = max(0, producer.waiters - 1)
+
+        # 远距离拖动：走双输入精准音频顺序截取，无需等待全片顺序视频转码
+        consumer = asyncio.current_task()
+        if consumer is None or not registry.register(session, consumer):
+            raise SegmentCancelled(session)
+        entry = self._generation_locks.setdefault(target, _Generation())
+        entry.users += 1
+        try:
+            if entry.task is None or entry.task.done():
+                async def _run_far_seek() -> Path:
+                    async with entry.lock:
+                        if target.is_file() and target.stat().st_size > 0:
+                            os.utime(target, None)
+                            return target
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        detail = ""
+                        async with self._gate():
+                            attempts = await asyncio.to_thread(
+                                self._accurate_audio_attempts, choice.path, source, start, duration,
+                                codec, max_height, pix_fmt,
+                            )
+                            for name, build in attempts:
+                                temporary = target.with_name(f"{uuid.uuid4().hex}.tmp.ts")
+                                try:
+                                    rc, stderr = await self._run(build(temporary), session, registry)
+                                    if rc == 0 and temporary.is_file() and temporary.stat().st_size:
+                                        written = temporary.stat().st_size
+                                        temporary.replace(target)
+                                        logger.info("HLS accurate-audio segment finished: %s", name)
+                                        await self._evict_after(written)
+                                        return target
+                                    if registry.is_cancelled(session):
+                                        raise SegmentCancelled(session)
+                                    detail = f"{name}: {stderr.decode('utf-8', 'replace')[-1000:]}"
+                                finally:
+                                    temporary.unlink(missing_ok=True)
+                        raise SegmentUnavailable(detail or "accurate-audio segment failed")
+
+                entry.task = asyncio.create_task(_run_far_seek())
+            generation = entry.task
+            await asyncio.wait({generation})
+            return generation.result()
+        finally:
+            registry.unregister(session, consumer)
+            entry.users -= 1
+            if entry.users == 0:
+                try:
+                    if entry.task is not None:
+                        await _cancel_and_wait(entry.task)
+                finally:
+                    if entry.users == 0 and self._generation_locks.get(target) is entry:
+                        self._generation_locks.pop(target, None)
 
     async def _run(self, command: list[str], session: str, registry: StreamSessionRegistry) -> tuple[int, bytes]:
         """跑一次 FFmpeg 并把进程登记到会话，取消时能被杀掉。返回 (退出码, stderr)。"""

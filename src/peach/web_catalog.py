@@ -1542,6 +1542,10 @@ def _name_shared_tags(contract: WebContract, aid, picked, related_tags) -> None:
 
 def q_related(contract: WebContract, aid, limit=24):
     """接着看：IDF 抑制泛标签，MMR 避免近重复连续占满列表。"""
+    return contract.cached_lru(f"related:{aid}:{limit}", lambda: _q_related_uncached(contract, aid, limit))
+
+
+def _q_related_uncached(contract: WebContract, aid, limit=24):
     from peach.related import rank_related
 
     with contract.read_connection() as c:
@@ -1588,7 +1592,7 @@ def q_related(contract: WebContract, aid, limit=24):
             "AND NOT peach_is_local_extra(a.name,a.path) "
             f"{lib_clause} "
             f"AND shared.entity_id IN ({source_marks}) GROUP BY a.id "
-            "ORDER BY count(DISTINCT shared.entity_id) DESC,a.id LIMIT 4000",
+            "ORDER BY count(DISTINCT shared.entity_id) DESC,a.id LIMIT 400",
             (aid, *lib_params, *source_entity_ids),
         )]
         candidate_rows = _one_card_per_release(

@@ -129,7 +129,15 @@ export function openPlayerMenu(player: VjsPlayer, x: number, y: number): void {
       item?.run();
     };
   });
-  const onDown = (event: Event) => { if (!menu.contains(event.target as Node)) closePlayerMenu() };
+  const onDown = (event: Event) => {
+    const target = event.target;
+    if (!menu.contains(target as Node)) {
+      if (target instanceof Element && target.closest('.video-js,media-container')) {
+        document.documentElement.dataset.peachMenuDismissedAt = String(Date.now());
+      }
+      closePlayerMenu();
+    }
+  };
   const onKey = (event: KeyboardEvent) => {
     /* 这一下 Escape 只关菜单：`preventDefault` 同时拦住舞台 dialog 的 `cancel`，舞台留着。 */
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closePlayerMenu(); restoreFocus(); return }

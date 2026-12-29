@@ -77,6 +77,21 @@ def vaapi_fast_sw_decode() -> bool:
     return _env_flag("PEACH_VAAPI_FAST_SW_DECODE", False)
 
 
+def allow_direct_no_ctts() -> bool:
+    """允许缺 ctts 表的标准 H.264/HEVC MP4 直接走 HTTP Range 播放，避免低功耗 NAS 被迫整片重编码。"""
+    return _env_flag("PEACH_ALLOW_DIRECT_NO_CTTS", False)
+
+
+def disable_external_timeline() -> bool:
+    """跳过视频源目录的外部时间轴边车扫描（.bif/.vtt），减少详情页打开时的冷盘目录读取延迟。"""
+    raw = os.environ.get("PEACH_DISABLE_EXTERNAL_TIMELINE", "").strip().lower()
+    if raw in _TRUTHY:
+        return True
+    if raw in _FALSY:
+        return False
+    return local_only_ui()
+
+
 def hls_max_concurrent() -> int:
     """HLS 分片最大并发转码进程数；0 表示按 CPU 核数自动决定，低功耗 NAS 可设为 1 避免多路抢核。"""
     raw = os.environ.get("PEACH_HLS_MAX_CONCURRENT", "").strip()

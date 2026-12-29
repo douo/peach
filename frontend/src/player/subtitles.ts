@@ -339,7 +339,12 @@ export class SubtitleControls {
 export function subtitlePanels(menu: HTMLElement, signal: AbortSignal): Panels {
   const close = () => { menu.hidden = true };
   document.addEventListener('pointerdown', (event) => {
-    if (!menu.hidden && !menu.contains(event.target as Node)) close();
+    if (!menu.hidden && !menu.contains(event.target as Node)) {
+      if (event.target instanceof Element && event.target.closest('.video-js,media-container')) {
+        document.documentElement.dataset.peachMenuDismissedAt = String(Date.now());
+      }
+      close();
+    }
   }, { signal });
   return {
     render(html: string): HTMLElement {

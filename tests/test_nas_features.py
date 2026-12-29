@@ -724,3 +724,86 @@ def test_proxy_https_cookie_and_logout_revocation(tmp_path: Path, monkeypatch) -
     )
     assert r_out.status_code == 204
     assert client.get("/api/ping", cookies={access.COOKIE: session_val}).status_code == 401
+
+
+def test_allow_direct_no_ctts_and_fast_mp4_profile_and_profile_cache(tmp_path: Path, monkeypatch) -> None:
+    """PEACH_ALLOW_DIRECT_NO_CTTS=1 放行缺 ctts 的 H.264 MP4；fast_mp4_profile 免起 ffprobe 并落盘 SQLite 缓存。"""
+    from peach import mp4index, nas_mode
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg not installed")
+
+    mp4_path = tmp_path / "sample_h264_aac.mp4"
+    subprocess.run([
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=160x120:d=1",
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+        str(mp4_path),
+    ], check=True, timeout=30)
+
+    monkeypatch.setenv("PEACH_ALLOW_DIRECT_NO_CTTS", "1")
+    assert nas_mode.allow_direct_no_ctts() is True
+
+    fast = mp4index.fast_mp4_profile(mp4_path, need_ctts_check=False)
+    assert fast is not None
+    vcodec, pix_fmt, acodec, dur, dot, tag = fast
+    assert vcodec == "h264"
+    assert pix_fmt == "yuv420p"
+    assert acodec == "aac"
+    assert dur > 0
+    assert dot is False
+    assert tag in ("avc1", "avc3")
+
+    # TranscodeService 走 fast_mp4_profile 不触发 ffprobe，且写入持久化 SQLite 缓存
+    svc = transcodes.TranscodeService(FFmpegResolver(tmp_path), tmp_path / "cache", prefer_hardware=False)
+    called_ffprobe = {"n": 0}
+    orig_exec = svc._execute
+
+    def spy_exec(cmd, **kw):
+        if "ffprobe" in str(cmd[0]):
+            called_ffprobe["n"] += 1
+        return orig_exec(cmd, **kw)
+
+    monkeypatch.setattr(svc, "_execute", spy_exec)
+    assert svc.requires_conversion(mp4_path) is False
+    assert called_ffprobe["n"] == 0
+    assert svc._profile_db_path.is_file()
+
+    # 新实例重启后可直接命中磁盘缓存
+    svc2 = transcodes.TranscodeService(FFmpegResolver(tmp_path), tmp_path / "cache", prefer_hardware=False)
+    st = mp4_path.stat()
+    disk_prof = svc2._load_disk_profile((str(mp4_path), st.st_size, st.st_mtime_ns))
+    assert disk_prof is not None and disk_prof.video_codec == "h264" and disk_prof.audio_codec == "aac"
+
+
+def test_unseekable_audio_sequential_hls_and_far_seek_commands(tmp_path: Path, monkeypatch) -> None:
+    """RealAudio cook 等交织音轨路由到 v4-seq 缓存、连续顺序 HLS 命令及双输入 atrim 远跳兜底。"""
+    from peach import segments
+
+    monkeypatch.setenv("PEACH_VAAPI_FAST_SW_DECODE", "1")
+    src = tmp_path / "retro_anime.mkv"
+    src.write_bytes(b"fake-mkv")
+    svc = segments.HlsSegmentService(FFmpegResolver(tmp_path), tmp_path / "hls", prefer_hardware=False)
+
+    assert svc._needs_sequential_audio(src, "cook") is True
+    assert svc._needs_sequential_audio(src, "aac") is False
+    assert svc._needs_sequential_audio(tmp_path / "old.rmvb", "") is True
+
+    p_seq = svc.cached_path(src, 42, 12, transcode=True, max_height=720, sequential_audio=True)
+    assert "-h264-v4-seq-720p" in str(p_seq)
+
+    cmd = svc._sequential_hls_command(Path("ffmpeg"), src, p_seq.parent, "rv40", 720, "yuv420p")
+    assert "-ss" not in cmd
+    assert "-f" in cmd and "hls" in cmd
+    assert "temp_file" in cmd
+    assert "-aac_coder" in cmd and "fast" in cmd
+    assert "-skip_loop_filter" not in cmd and "-flags2" not in cmd
+
+    far_attempts = svc._accurate_audio_attempts(Path("ffmpeg"), src, 72.0, 6.0, "rv40", 720, "yuv420p")
+    far_cmd = far_attempts[0][1](tmp_path / "out.ts")
+    assert far_cmd.count("-i") == 2
+    assert any("atrim=start=72.000:duration=6.000" in tok for tok in far_cmd)
+    assert "-aac_coder" in far_cmd and "fast" in far_cmd
+    assert "-skip_loop_filter" not in far_cmd and "-flags2" not in far_cmd

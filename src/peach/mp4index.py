@@ -216,6 +216,150 @@ def composition_offsets_present(
     return _find(moov, *found[1], b"ctts") is not None
 
 
+_AVC_8BIT_420_PROFILES = frozenset({66, 77, 88, 100})
+
+
+def _esds_audio_codec(payload: bytes, start: int, end: int) -> str | None:
+    """从 mp4a 的 esds box 中解析 objectTypeIndication（0x40/0x66-0x68 为 AAC，0x69/0x6b 为 MP3）。"""
+    cursor = start + 4  # skip fullbox version + flags
+    while cursor + 2 < end:
+        tag = payload[cursor]
+        cursor += 1
+        # ISO 14496-1 expandable size encoding (up to 4 bytes)
+        length = 0
+        for _ in range(4):
+            if cursor >= end:
+                return None
+            byte = payload[cursor]
+            cursor += 1
+            length = (length << 7) | (byte & 0x7F)
+            if not (byte & 0x80):
+                break
+        if tag == 0x03:  # ES_DescrTag
+            if cursor + 3 > end:
+                return None
+            flags = payload[cursor + 2]
+            cursor += 3
+            if flags & 0x80:
+                cursor += 2
+            if flags & 0x40:
+                if cursor >= end:
+                    return None
+                cursor += 1 + payload[cursor]
+            if flags & 0x20:
+                cursor += 2
+            continue
+        if tag == 0x04:  # DecoderConfigDescrTag
+            if cursor >= end:
+                return None
+            oti = payload[cursor]
+            if oti in (0x40, 0x66, 0x67, 0x68):
+                return "aac"
+            if oti in (0x69, 0x6B):
+                return "mp3"
+            return None
+        cursor += length
+    return None
+
+
+def fast_mp4_profile(
+    path: Path | str,
+    *,
+    need_ctts_check: bool = True,
+    probe_bytes: int = HEADER_PROBE_BYTES,
+) -> tuple[str, str, str, float, bool, str] | None:
+    """纯 Python 读 `moov` 快速识别标准 8-bit H.264 + AAC/MP3 MP4，免起 ffprobe（约 10ms）。
+
+    返回 `(video_codec, pixel_format, audio_codec, duration, decode_order_timestamps, codec_tag)`；
+    遇到非标准编码、10-bit/4:2:2、HEVC、非 AAC/MP3 音轨或缺少 `ctts` 且需查 B 帧时一律返回 None，
+    交给 ffprobe 精确判定，绝不误判。
+    """
+    moov = _moov_of(path, probe_bytes)
+    if not moov:
+        return None
+    end = len(moov)
+    duration = 0.0
+    mvhd = _find(moov, 0, end, b"mvhd")
+    if mvhd:
+        box = moov[mvhd[0]:mvhd[1]]
+        if box[:1] == b"\x01" and len(box) >= 32:
+            scale, length = int.from_bytes(box[20:24], "big"), int.from_bytes(box[24:32], "big")
+        elif len(box) >= 20:
+            scale, length = int.from_bytes(box[12:16], "big"), int.from_bytes(box[16:20], "big")
+        else:
+            scale = length = 0
+        if scale and length:
+            duration = round(length / scale, 3)
+
+    video_codec = ""
+    codec_tag = ""
+    pixel_format = ""
+    has_ctts = False
+    audio_codec: str | None = ""
+    seen_audio = False
+
+    for box, body, stop in _iter_boxes(moov, 0, end):
+        if box != b"trak":
+            continue
+        mdia = _find(moov, body, stop, b"mdia")
+        if not mdia:
+            continue
+        hdlr = _find(moov, *mdia, b"hdlr")
+        if not hdlr or hdlr[0] + 12 > hdlr[1]:
+            continue
+        subtype = moov[hdlr[0] + 8:hdlr[0] + 12]
+        minf = _find(moov, *mdia, b"minf")
+        stbl = _find(moov, *minf, b"stbl") if minf else None
+        stsd = _find(moov, *stbl, b"stsd") if stbl else None
+        if not stbl or not stsd or stsd[0] + 16 > stsd[1]:
+            continue
+        entry_size = int.from_bytes(moov[stsd[0] + 8:stsd[0] + 12], "big")
+        entry_start = stsd[0] + 8
+        entry_end = min(stsd[1], entry_start + entry_size)
+        if entry_size < 16 or entry_end <= entry_start + 8:
+            continue
+        fourcc = moov[entry_start + 4:entry_start + 8]
+        if subtype == b"vide" and not video_codec:
+            if fourcc not in (b"avc1", b"avc3"):
+                return None
+            # VisualSampleEntry 固定头 78 字节（含 8 字节 size+fourcc 共 86 字节）之后为子盒（含 avcC）
+            avcc = _find(moov, entry_start + 86, entry_end, b"avcC") if entry_start + 86 < entry_end else None
+            if not avcc or avcc[0] + 2 > avcc[1]:
+                return None
+            profile_idc = moov[avcc[0] + 1]
+            if profile_idc not in _AVC_8BIT_420_PROFILES:
+                return None
+            video_codec = "h264"
+            codec_tag = fourcc.decode("ascii", "ignore").lower()
+            pixel_format = "yuv420p"
+            has_ctts = _find(moov, *stbl, b"ctts") is not None
+            if need_ctts_check and not has_ctts:
+                return None
+        elif subtype == b"soun" and not seen_audio:
+            seen_audio = True
+            if fourcc == b"mp4a":
+                # AudioSampleEntry v0 头长 36 字节（含 8 字节 size+fourcc），v1 为 52，v2 为 72
+                version = int.from_bytes(moov[entry_start + 16:entry_start + 18], "big") if entry_start + 18 <= entry_end else 0
+                child_offset = entry_start + (72 if version == 2 else 52 if version == 1 else 36)
+                esds = _find(moov, child_offset, entry_end, b"esds") if child_offset < entry_end else None
+                if not esds:
+                    # 部分封装在 wave 子盒里放 esds
+                    wave = _find(moov, child_offset, entry_end, b"wave") if child_offset < entry_end else None
+                    if wave:
+                        esds = _find(moov, *wave, b"esds")
+                audio_codec = _esds_audio_codec(moov, *esds) if esds else None
+                if audio_codec is None:
+                    return None
+            elif fourcc in (b".mp3", b"mp3 "):
+                audio_codec = "mp3"
+            else:
+                return None
+
+    if not video_codec or audio_codec is None:
+        return None
+    return video_codec, pixel_format, audio_codec, duration, False, codec_tag
+
+
 def keyframe_seconds(path: Path | str, probe_bytes: int = HEADER_PROBE_BYTES) -> list[float] | None:
     """返回 MP4 的关键帧时间（秒）。拿不到就返回 None，由调用方回退到标准 Range。"""
     moov = _moov_of(path, probe_bytes)

@@ -17,6 +17,8 @@ export function wirePlayerInteractions(root: HTMLElement, video: HTMLVideoElemen
   let message: ReturnType<typeof setTimeout> | undefined;
   let lastTap: { at: number; zone: number } | null = null;
   let ignoreClickUntil = 0;
+  let ignoreMenuClickUntil = 0;
+  let ignoreMenuDblclickUntil = 0;
   const pointers = new Set<number>();
   let gesture: { id: number; x: number; y: number; width: number; height: number; from: number;
     volume: number; muted: boolean; axis: '' | 'seek' | 'volume' | 'scroll' | 'hold'; to?: number | undefined; rate?: number;
@@ -25,7 +27,14 @@ export function wirePlayerInteractions(root: HTMLElement, video: HTMLVideoElemen
     const value = Math.max(0, Math.round(seconds));
     return `${Math.floor(value / 3600) ? `${Math.floor(value / 3600)}:` : ''}${String(Math.floor(value / 60) % 60).padStart(2, '0')}:${String(value % 60).padStart(2, '0')}`;
   };
+  const menuJustDismissed = () => {
+    const at = Number(document.documentElement.dataset.peachMenuDismissedAt || 0);
+    return at > 0 && Date.now() - at < 450;
+  };
+  const clearMenuDismissed = () => { delete document.documentElement.dataset.peachMenuDismissedAt };
   const menuOpen = () => !!root.querySelector('[aria-expanded="true"]');
+  const popupMenuOpen = () => !!root.querySelector('[aria-expanded="true"]:not([data-player-expand])')
+    || !!document.querySelector('#playerMenu:not([hidden])');
   const show = () => { root.classList.add('vjs-user-active'); root.classList.remove('vjs-user-inactive') };
   const hide = () => { root.classList.remove('vjs-user-active'); root.classList.add('vjs-user-inactive') };
   const active = () => {
@@ -89,11 +98,20 @@ export function wirePlayerInteractions(root: HTMLElement, video: HTMLVideoElemen
     if (!touchEnabled) return;
     if (event.pointerType === 'touch' && !gestureSettings().touchGestures) { root.dataset.playerInput = 'touch'; active(); return }
     const visible = root.classList.contains('vjs-user-active');
+    const menuActive = popupMenuOpen() || menuJustDismissed();
     if (event.pointerType !== 'touch') {
-      cancel(); root.dataset.playerInput = 'mouse'; ignoreClickUntil = 0; active();
+      cancel(); root.dataset.playerInput = 'mouse';
+      if (menuActive && surface(event)) {
+        // 菜单展开时点击视频区域只收起菜单，吞掉紧随其后的 click/dblclick，不误切播放状态。
+        ignoreMenuClickUntil = Date.now() + 450;
+        ignoreMenuDblclickUntil = Date.now() + 450;
+        active();
+        return;
+      }
+      ignoreClickUntil = 0; ignoreMenuClickUntil = 0; active();
       // 鼠标左键按在画面上也起手势；控件、右键和关掉手势时照旧只是鼠标。
       if (event.pointerType !== 'mouse' || event.button !== 0
-        || !gestureSettings().touchGestures || !surface(event) || menuOpen()) return;
+        || !gestureSettings().touchGestures || !surface(event) || menuActive) return;
       pointers.add(event.pointerId);
     } else {
       root.dataset.playerInput = 'touch'; pointers.add(event.pointerId); active();
@@ -105,7 +123,7 @@ export function wirePlayerInteractions(root: HTMLElement, video: HTMLVideoElemen
     const rect = root.getBoundingClientRect();
     gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, width: Math.max(rect.width, 1),
       height: Math.max(rect.height, 1), from: video.currentTime, volume: video.volume, muted: video.muted,
-      axis: '', menu: menuOpen(), visible, mouse };
+      axis: '', menu: menuActive, visible, mouse };
     // 指针在两次事件之间被系统收回时这里会抛错，手势照样往下走，不能停在半截。
     // 鼠标等到真起了手势才捕获：先捕获的话随后的 click 落在外壳上，画面收不到单击，切不了播放。
     if (!mouse) try { root.setPointerCapture?.(event.pointerId) } catch { /* 没捕获到也能靠 window 上的抬起收尾。 */ }
@@ -193,10 +211,20 @@ export function wirePlayerInteractions(root: HTMLElement, video: HTMLVideoElemen
   root.addEventListener('pointercancel', () => { ignoreClickUntil = Date.now() + 1000; cancel() }, { signal });
   root.addEventListener('lostpointercapture', () => { if (gesture) cancel() }, { signal });
   root.addEventListener('click', event => {
+    if (!touchEnabled) return;
+    if (!surface(event)) { clearMenuDismissed(); active(); return }
+    if (Date.now() < ignoreMenuClickUntil || menuJustDismissed()) {
+      ignoreMenuClickUntil = 0;
+      ignoreMenuDblclickUntil = Date.now() + 450;
+      clearMenuDismissed();
+      event.preventDefault(); event.stopImmediatePropagation(); return;
+    }
+    if (Date.now() < ignoreClickUntil) {
+      event.preventDefault(); event.stopImmediatePropagation(); return;
+    }
     // 关掉触摸手势时，轻点画面照鼠标单击处理（切换播放），不再吞掉合成点击。
-    if (!touchEnabled || !gestureSettings().touchGestures) return;
-    if (!surface(event)) { active(); return }
-    if ((event as PointerEvent).pointerType === 'touch' || Date.now() < ignoreClickUntil) {
+    if (!gestureSettings().touchGestures) return;
+    if ((event as PointerEvent).pointerType === 'touch') {
       event.preventDefault(); event.stopImmediatePropagation(); return;
     }
   }, { signal, capture: true });
@@ -206,7 +234,9 @@ export function wirePlayerInteractions(root: HTMLElement, video: HTMLVideoElemen
   }, { signal });
   root.addEventListener('dblclick', event => {
     if (!surface(event)) return;
-    if (Date.now() < ignoreClickUntil) { event.preventDefault(); event.stopImmediatePropagation(); return }
+    if (Date.now() < ignoreClickUntil || Date.now() < ignoreMenuDblclickUntil || menuJustDismissed()) {
+      event.preventDefault(); event.stopImmediatePropagation(); return;
+    }
     if (event.target === video) root.querySelector<HTMLElement>('media-fullscreen-button')?.click();
   }, { signal, capture: true });
   root.addEventListener('focusin', active, { signal });

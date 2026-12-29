@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { wirePlayerInteractions } from '../src/player/touch-controls';
 import { DEFAULT_GESTURES, configureGestureSettings, normalizeGestures } from '../src/player/gesture-settings';
 
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); document.body.replaceChildren() });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); delete document.documentElement.dataset.peachMenuDismissedAt; document.body.replaceChildren() });
 function fixture(paused = false, touchEnabled = true) {
   vi.useFakeTimers();
   const root = document.createElement('div'); root.className = 'video-js vjs-user-active';
@@ -200,6 +200,56 @@ describe('播放器按实际输入区分触摸和鼠标', () => {
     tap(); pointer('pointerdown', 500, 300, 'mouse'); click(); expect(pause).toHaveBeenCalledOnce();
     const button = document.createElement('media-fullscreen-button'), enter = vi.fn(); button.onclick = enter; root.append(button);
     video.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); expect(enter).toHaveBeenCalledOnce(); abort.abort();
+  });
+  it('设置菜单展开时鼠标点击画面只关闭菜单，不切换播放状态；再次点击才暂停', () => {
+    const { root, video, pointer, click, abort } = fixture();
+    const pause = vi.spyOn(video, 'pause');
+    const bezel = vi.fn(); root.addEventListener('click', bezel, true);
+    const toggle = root.querySelector('button')!;
+    toggle.className = 'vjs-peach-settings-toggle';
+    toggle.setAttribute('aria-expanded', 'true');
+    // 模拟 controls.ts 在冒泡阶段 pointerdown 关闭菜单并打标
+    pointer('pointerdown', 500, 300, 'mouse');
+    toggle.setAttribute('aria-expanded', 'false');
+    document.documentElement.dataset.peachMenuDismissedAt = String(Date.now());
+    pointer('pointerup', 500, 300, 'mouse');
+    click();
+    expect(pause).not.toHaveBeenCalled();
+    expect(bezel).not.toHaveBeenCalled();
+    // 菜单关闭后再次单击画面，恢复正常切换播放
+    pointer('pointerdown', 500, 300, 'mouse');
+    pointer('pointerup', 500, 300, 'mouse');
+    click();
+    expect(pause).toHaveBeenCalledOnce();
+    expect(bezel).toHaveBeenCalledOnce();
+    abort.abort();
+  });
+  it('右键菜单在捕获阶段 pointerdown 关闭时，紧随其后的鼠标 click/dblclick 也不切换播放或全屏', () => {
+    const { root, video, pointer, click, abort } = fixture();
+    const pause = vi.spyOn(video, 'pause');
+    const fullscreen = document.createElement('media-fullscreen-button'); root.append(fullscreen);
+    const enter = vi.fn(); fullscreen.onclick = enter;
+    // 模拟 menu.ts 在 document capture pointerdown 已先关闭 #playerMenu 并打标
+    document.documentElement.dataset.peachMenuDismissedAt = String(Date.now());
+    pointer('pointerdown', 500, 300, 'mouse');
+    pointer('pointerup', 500, 300, 'mouse');
+    click();
+    video.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    expect(pause).not.toHaveBeenCalled();
+    expect(enter).not.toHaveBeenCalled();
+    abort.abort();
+  });
+  it('窄屏控制条展开按钮不拦截画面单击切换播放', () => {
+    const { root, video, pointer, click, abort } = fixture();
+    const pause = vi.spyOn(video, 'pause');
+    const expand = root.querySelector('button')!;
+    expand.setAttribute('data-player-expand', '');
+    expand.setAttribute('aria-expanded', 'true');
+    pointer('pointerdown', 500, 300, 'mouse');
+    pointer('pointerup', 500, 300, 'mouse');
+    click();
+    expect(pause).toHaveBeenCalledOnce();
+    abort.abort();
   });
 });
 

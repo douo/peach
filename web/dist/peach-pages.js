@@ -2,7 +2,7 @@
 (function() {
 	try {
 		var e = typeof globalThis < "u" ? globalThis : typeof window < "u" ? window : typeof global < "u" ? global : typeof self < "u" ? self : {}, t = new e.Error().stack;
-		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "7833d271-192e-43aa-805e-7c267aa78e52", e._sentryDebugIdIdentifier = "sentry-dbid-7833d271-192e-43aa-805e-7c267aa78e52");
+		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "61202450-86ac-4997-abe8-1dfb05c8d261", e._sentryDebugIdIdentifier = "sentry-dbid-61202450-86ac-4997-abe8-1dfb05c8d261");
 	} catch {}
 })();
 var e = Object.create, t = Object.defineProperty, n = Object.getOwnPropertyDescriptor, r = Object.getOwnPropertyNames, i = Object.getPrototypeOf, a = Object.prototype.hasOwnProperty, o = (e, t, n) => () => {
@@ -41545,7 +41545,7 @@ var B0 = null, V0 = globalThis;
 V0.__peachMenuCloser || (V0.__peachMenuCloser = !0, document.addEventListener("click", (e) => {
 	if (!B0) return;
 	let t = e.target;
-	B0.menu.contains(t) || B0.toggle.contains(t) || (!B0.mount.contains(t) || t instanceof Element && t.closest("a[href],button,input,select,textarea,summary,[role=button],[role=menuitem],[tabindex]")) && B0.setOpen(!1);
+	B0.menu.contains(t) || B0.toggle.contains(t) || (!B0.mount.contains(t) || t instanceof Element && t.closest("a[href],button,input,select,textarea,summary,[role=button],[role=menuitem],[tabindex]")) && (t instanceof Element && t.closest(".video-js,media-container") && (document.documentElement.dataset.peachMenuDismissedAt = String(Date.now())), B0.setOpen(!1));
 }, !0));
 var H0 = /* @__PURE__ */ new WeakMap();
 function U0(e) {
@@ -63336,4 +63336,4 @@ Rt(), xR();
 var CR = document.getElementById("peach-page"), wR = CR ? SR[CR.dataset.page ?? ""] : void 0;
 CR && wR && (0, qt.createRoot)(CR).render(/* @__PURE__ */ (0, G.jsx)(Z8, { children: /* @__PURE__ */ (0, G.jsx)(wR, { data: { ...CR.dataset } }) }));
 
-//# debugId=7833d271-192e-43aa-805e-7c267aa78e52
+//# debugId=61202450-86ac-4997-abe8-1dfb05c8d261

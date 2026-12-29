@@ -73,6 +73,9 @@ def q_timeline(contract, args):
     cached = timeline_sheets.read_meta(contract.timeline_root, asset_id)
     if cached:
         cached = {**cached, 'source': 'peach'}
+    from . import nas_mode
+    if nas_mode.disable_external_timeline():
+        return cached or {}
     external = external_timeline(contract, asset_id)
     if external is not None:
         return {**external.metadata(), **({'fallback': cached} if cached else {})}
