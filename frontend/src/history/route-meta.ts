@@ -60,6 +60,7 @@ const ROUTE_ENTRIES = {
   '/agencies/*': { reload: 'reopen' },
   '/tags/*': { reload: 'reopen' },
   '/playlists': { nav: 'playlists', title: t('shell:routeTitle.playlists'), refresh: 'reopen' },
+  '/shows': { nav: 'shows', title: t('shell:routeTitle.shows'), refresh: 'reopen' },
   // 关注页重画要联网取一遍卡面，「换一批」只由页面自己的按钮触发。
   '/follow': { nav: 'follow', title: t('shell:routeTitle.following'), refresh: 'skip' },
   // 目录：首页的标签按栏目取（`homeRouteLabel`），三个筛选态与垃圾文件的侧栏键与标签同 `STATE_ROUTES`、`STATE_LABELS`。

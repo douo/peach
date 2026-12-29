@@ -8,6 +8,7 @@ import { appSettingsStore } from '@peach/appearance';
 import type { CoverState } from '@peach/card-art';
 import { api } from '@peach/legacy/core';
 import { apiSend } from '../../api';
+import { isLocalOnlyUi } from '../../core/local-only-ui';
 
 import { withBackoff } from '../../polling';
 import { queryClient } from '../query';
@@ -48,6 +49,7 @@ export const feedNewKey = (entityId: number | null) => ['feed-new', entityId ?? 
  *  服务器的一次拉取。条目返回后立即显示文字与操作，封面在各自的图片格里继续等待。
  *  一行取几部按设置弹窗「新作显示数量」（`feedLimit`），改了由壳作废两行的查询重取。 */
 export async function fetchFeedNew(entityId: number | null, rowHtml: FeedRowHtml): Promise<FeedNew> {
+  if (isLocalOnlyUi()) return { items: [], html: '', fetching: false, coverNetwork: 0 };
   const query = new URLSearchParams({ limit: String(appSettingsStore().value.feedLimit) });
   if (entityId) query.set('entity', String(entityId));
   const data = await api(`/api/feeds/discoveries?${query}`) as FeedDiscoveries;
@@ -103,6 +105,7 @@ export interface FeedNewProps {
 
 /** 每次进入目录页读取最新条目；图片不阻挡条目返回。 */
 export async function prefetchFeedNew(props: FeedNewProps): Promise<void> {
+  if (isLocalOnlyUi()) return;
   queryClient.removeQueries({ queryKey: feedNewKey(null) });
   await queryClient.prefetchQuery(feedNewOptions(null, props.helpers.feedRowHtml));
 }

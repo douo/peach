@@ -27,6 +27,7 @@ import { createPortal, flushSync } from 'react-dom';
 import type { RootOptions } from 'react-dom/client';
 import { Route, Router, Routes, useLocation, useNavigate, type NavigateFunction } from 'react-router';
 import { esc } from '../../core';
+import { isLocalOnlyUi } from '../../core/local-only-ui';
 import { t } from '../../i18n';
 
 import {
@@ -242,10 +243,10 @@ export function RouterRoot({ children, actions = null, background, processing = 
           <MediaDirectoryBrowser />
           <QueueRequests />
           {processing && actions ? <LibraryProcessingDock toast={actions.toast} /> : null}
-          {processing && actions ? <NetworkBanner /> : null}
-          {processing && actions ? <ClientUpdateBanner navigate={actions.navigate} /> : null}
+          {processing && actions && !isLocalOnlyUi() ? <NetworkBanner /> : null}
+          {processing && actions && !isLocalOnlyUi() ? <ClientUpdateBanner navigate={actions.navigate} /> : null}
           {processing && actions ? <TutorialCenter actions={actions} /> : null}
-          {processing && actions ? <ReleaseNotice navigate={actions.navigate} /> : null}
+          {processing && actions && !isLocalOnlyUi() ? <ReleaseNotice navigate={actions.navigate} /> : null}
           <RouteGroups>{children}</RouteGroups>
         </PeachRouter>
       </ShellActionsContext.Provider>

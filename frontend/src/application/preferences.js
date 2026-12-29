@@ -30,6 +30,9 @@ import { tagLabel } from '../core/tags';
 import { codedText } from '../core/server-text';
 import { rereadPlaylists } from './playlists.js';
 import { receiptsState } from './receipts.js';
+import { currentLibraryId, rollLibrarySeed } from '../core/library-scope';
+import { refreshLibraries } from '../library-catalog';
+import { queryClient } from '@peach/query';
 import { dropBars } from './../catalog-bars';
 import { applicationEffects } from './effects';
 import { syncPhotoWalls } from './entity.js';
@@ -94,6 +97,12 @@ export async function refreshAll(automatic=false){
     const path=decodeURIComponent(location.pathname),refresh=navigationState.routeMeta(path)?.route.refresh;
     if(refresh==='skip')return;
     if(path==='/playlists'){rereadPlaylists();return}
+    if(path==='/shows'){
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['anime-series-list'] }),
+        refreshLibraries(),
+      ]);
+    }
     const target=refresh==='reopen'?path:'/stats';
     refreshPageNavigation();
     if(target===path)navigationState.navigatePath(location.pathname+location.search+location.hash,true,peachHistory.navigation.location.state);
@@ -101,10 +110,12 @@ export async function refreshAll(automatic=false){
     return;
   }
   if(!$('#index').hidden){return}
-  state.sort='seed';state.dir='';state.seed=receiptsState.rollSeed();notifyShell();
-  // 顶部三层（女优头像、厂牌、标签）有 30 秒会话缓存，而 refreshAll 只重载网格：
-  // 不清掉这两个缓存，「换一批」之后上面还是同一批人。
+  state.sort='seed';state.dir='';state.seed=rollLibrarySeed(currentLibraryId(),receiptsState.rollSeed);notifyShell();
+  // 顶部三层（女优头像、厂牌、标签）有会话缓存，而 refreshAll 只重载网格：
+  // 同时刷新媒体库列表与番组合集缓存，保证侧栏与横幅的 series_count 与最新状态一致。
   dropBars();
+  void queryClient.invalidateQueries({ queryKey: ['anime-series-list'] });
+  void refreshLibraries();
   /* 网格和顶部三层一起换，两边耗时不一样，所以转圈归这一层管：换批键转到这个 Promise
      落定，网格先到时标签条还在等的那段时间里它不停。顶部三层与标签条不铺骨架——它们此刻
      有内容在屏幕上，撕成灰条再填回去比直接换掉更晃眼；只铺一层微光，骨架留给从无到有的首屏。 */
@@ -205,7 +216,7 @@ preferencesState.settingsEffects = {
   performerNameLanguage:()=>{
     setNameLanguage(preferencesState.appSettings.performerNameLanguage);
     loadingState.syncPageTitle(location.href);
-    catalogState.barsRendered='';buildBars();
+    catalogState.barsRendered='';catalogState.topsRendered='';buildBars();
   },
   /* 按本地存下的那份重新算一遍：算出来和页面正在用的不同才重载。存储不可写时算出来还是旧语言，不会一直重载。 */
   interfaceLanguage:()=>{

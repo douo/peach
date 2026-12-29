@@ -1,4 +1,5 @@
 import { peachHistory, isOverlayPath, isPreferencePath, routeMetaOf, type Navigation } from './index';
+import { currentLibraryId } from '../core/library-scope';
 import { routeScrollBehavior, scrollToAnchor } from '../ui-kit/anchor-scroll';
 import { portraitColumn } from './page-title';
 
@@ -12,7 +13,9 @@ const visits = new Map<string, Visit>();
 const addresses = new Map<string, Visit>();
 const columns = new Map<string, string>();
 let active: Navigation;
+let activeLibrary = '';
 let from: Navigation['location'];
+let fromLibrary = '';
 let departure = { left: window.scrollX, top: window.scrollY };
 let restoring: Visit | undefined;
 let positioned = -1;
@@ -72,13 +75,14 @@ const identity = (location: typeof active.location) => {
   const query = new URLSearchParams(location.search);
   return `${location.pathname}:${query.get('jav') === '1'}:${portraitColumn(query)}`;
 };
-const address = (location: typeof active.location) => {
+const address = (location: typeof active.location, lib = currentLibraryId()) => {
   const query = new URLSearchParams(location.search);
   query.delete('edit');
   query.sort();
-  return location.pathname + (query.size ? `?${query}` : '') + location.hash;
+  return `${lib}\0${location.pathname}${query.size ? `?${query}` : ''}${location.hash}`;
 };
-const visitKey = (location: typeof active.location) => `${location.key}:${address(location)}`;
+const visitKey = (location: typeof active.location, lib = currentLibraryId()) => `${location.key}:${address(location, lib)}`;
+const columnSlot = (key: string, lib = currentLibraryId()) => `${lib}\0${key}`;
 function columnKeys(location: typeof active.location): string[] {
   if (!page(location.pathname)) return [];
   if (location.pathname === '/') {
@@ -98,15 +102,15 @@ function columnAddress(location: typeof active.location): string {
   query.delete('q');
   return '/' + (query.size ? `?${query}` : '') + location.hash;
 }
-function rememberColumns(): void {
+function rememberColumns(lib = activeLibrary || currentLibraryId()): void {
   const location = active.location;
-  for (const key of columnKeys(location)) columns.set(key, columnAddress(location));
+  for (const key of columnKeys(location)) columns.set(columnSlot(key, lib), columnAddress(location));
 }
 
 /** 同一标签页再次进入栏目，沿用最后一次的地址；已在该栏目时保持当前视图，搜索结果回到不带词的那一屏。 */
 export function rememberedSidebarPath(key: string): string | undefined {
   installPageNavigation();
-  return columnKeys(active.location).includes(key) ? columnAddress(active.location) : columns.get(key);
+  return columnKeys(active.location).includes(key) ? columnAddress(active.location) : columns.get(columnSlot(key));
 }
 
 /** 主动刷新和已启用的自动换批按原刷新入口取新内容，不认领旧视图。 */
@@ -116,7 +120,9 @@ function installPageNavigation(): void {
   if (installed) return;
   installed = true;
   active = peachHistory.navigation;
+  activeLibrary = currentLibraryId();
   from = active.location;
+  fromLibrary = activeLibrary;
   window.history.scrollRestoration = 'manual';
   document.addEventListener('scrollend', event => {
     if (event.target !== document) return;
@@ -125,6 +131,8 @@ function installPageNavigation(): void {
   });
   peachHistory.listen(next => {
     from = active.location;
+    fromLibrary = activeLibrary;
+    const nextLibrary = currentLibraryId();
     departure = { left: window.scrollX, top: window.scrollY };
     if (page(next.location.pathname)) holdScrollAnchor();
     else {
@@ -133,26 +141,33 @@ function installPageNavigation(): void {
       releaseScrollAnchor(next.seq);
     }
     if (page(from.pathname)) {
-      const saved = visits.get(visitKey(from)) ?? { ...departure, state: new Map<string, unknown>() };
+      const saved = visits.get(visitKey(from, fromLibrary)) ?? { ...departure, state: new Map<string, unknown>() };
       Object.assign(saved, departure);
-      visits.set(visitKey(from), saved);
-      addresses.set(address(from), saved);
-      rememberColumns();
+      visits.set(visitKey(from, fromLibrary), saved);
+      addresses.set(address(from, fromLibrary), saved);
+      rememberColumns(fromLibrary);
     }
     if (next.action === 'REPLACE') {
-      const previous = visits.get(visitKey(from));
-      if (previous) visits.set(visitKey(next.location), { ...previous, state: new Map(previous.state) });
-      if (restoring) restoring = visits.get(visitKey(next.location));
+      if (fromLibrary === nextLibrary) {
+        const previous = visits.get(visitKey(from, fromLibrary));
+        if (previous) visits.set(visitKey(next.location, nextLibrary), { ...previous, state: new Map(previous.state) });
+        if (restoring) restoring = visits.get(visitKey(next.location, nextLibrary));
+      } else {
+        restoring = undefined;
+      }
     } else {
-      restoring = next.action === 'POP' ? visits.get(visitKey(next.location)) : addresses.get(address(next.location));
+      restoring = next.action === 'POP'
+        ? visits.get(visitKey(next.location, nextLibrary))
+        : addresses.get(address(next.location, nextLibrary));
     }
     if (refreshing) restoring = undefined;
     refreshing = false;
     if (restoring) {
       restoring = { ...restoring, state: new Map(restoring.state) };
-      visits.set(visitKey(next.location), restoring);
+      visits.set(visitKey(next.location, nextLibrary), restoring);
     }
     active = next;
+    activeLibrary = nextLibrary;
     // 路由根在同一次历史变化里同步提交，没重画的页面可能先于这里报过就绪：不再等它。
     if (positioned === next.seq) {
       restoring = undefined;
@@ -166,12 +181,13 @@ function installPageNavigation(): void {
 export function rememberPageState<T>(name: string, value: T): void {
   installPageNavigation();
   if (!page(active.location.pathname)) return;
-  const saved = visits.get(visitKey(active.location)) ?? {
+  const lib = activeLibrary || currentLibraryId();
+  const saved = visits.get(visitKey(active.location, lib)) ?? {
     left: window.scrollX, top: window.scrollY, state: new Map<string, unknown>(),
   };
   saved.state.set(name, value);
-  visits.set(visitKey(active.location), saved);
-  rememberColumns();
+  visits.set(visitKey(active.location, lib), saved);
+  rememberColumns(lib);
 }
 
 /** 栏目往返、后退前进及其规范地址重定向，读取离开时保存的状态。 */
@@ -246,9 +262,11 @@ export async function pageNavigationReady(isCurrent: () => boolean, results?: El
     let target: Element | null = null;
     try { target = document.getElementById(decodeURIComponent(navigation.location.hash.slice(1))) } catch { /* 无效锚点不定位 */ }
     trackElementScroll(target);
-  } else if (navigation.action === 'REPLACE' && identity(from) === identity(navigation.location)) {
+  } else if (navigation.action === 'REPLACE' && fromLibrary === activeLibrary
+    && identity(from) === identity(navigation.location)) {
     window.scrollTo({ ...departure, behavior: 'instant' });
-  } else if (results?.getClientRects().length && identity(from) === identity(navigation.location)
+  } else if (results?.getClientRects().length && fromLibrary === activeLibrary
+    && identity(from) === identity(navigation.location)
     && from.search !== navigation.location.search) {
     const inset = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
     if (results.getBoundingClientRect().top < inset) {

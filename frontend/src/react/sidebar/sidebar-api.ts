@@ -81,6 +81,8 @@ export interface SidebarChrome {
   /** 品牌键（`#brandHome`）：组件取回媒体库后按当前那一个写名字与记号。 */
   brand: HTMLElement;
   closeLibraryMenu(): void;
+  /** 站内软切换媒体库；缺省时由调用方回退到传统跳转。 */
+  selectLibrary?(id: string, name: string): void;
   /** 「管理媒体库」：收起弹层与窄屏抽屉，打开设置里的媒体库那一节。 */
   manageLibraries(): void;
   /** 底栏的明暗两档：写进界面偏好，再画到页面上。 */
@@ -100,6 +102,8 @@ export interface SidebarHost {
   navTo(key: string): void;
   /** 双击导航时平滑回顶，保留该栏目内容和筛选。 */
   navToTop(): void;
+  /** 站内软切换媒体库。 */
+  selectLibrary?(id: string, name: string): void;
   openDrawer(open: boolean): void;
   /** 一枚目录筛选键：`multi` 的组按逗号列表增减，其余组单选、再点一次取消。 */
   toggleChip(key: string, value: string, multi: boolean): void;

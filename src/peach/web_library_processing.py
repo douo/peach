@@ -2,6 +2,7 @@
 import json
 import hashlib
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -147,12 +148,60 @@ def _estimate(contract, args):
                                incremental=body.get('incremental', False), library_id=body.get('library_id'))}
 
 
+_IDLE_PROCESSING_CACHE_TTL = 4.0
+
+
+def _idle_processing_fingerprint(contract, config, control, live):
+    from . import job_recovery, library_new_assets, media_processing_policy
+    from .library_processing import state_path
+    from .web_state import db_change_token, file_stamp, path_version
+
+    state_dir = config.directory('state')
+    job_id = str((live or {}).get('job_id') or '')
+    cover_root = getattr(contract, 'cover_root', None)
+    poster_root = getattr(contract, 'poster_root', None)
+    return (
+        str(state_dir),
+        db_change_token(contract.db_path, contract=contract),
+        getattr(contract, 'cache_generation', 0),
+        file_stamp(state_path(config)),
+        file_stamp(library_new_assets._path(contract.db_path)),
+        file_stamp(state_dir / media_processing_policy.FILENAME),
+        file_stamp(state_dir / 'library-processing-control.json'),
+        file_stamp(job_recovery._path(contract.db_path, 'library-processing')),
+        control.mode,
+        control.next_mode,
+        control.cancelled,
+        control.job_id,
+        control.skip_asset_id,
+        job_id,
+        (live or {}).get('status'),
+        (live or {}).get('started_at'),
+        path_version(cover_root) if cover_root is not None else None,
+        path_version(poster_root) if poster_root is not None else None,
+    )
+
+
 def q_library_processing(contract, _args):
     if _args.get('directories') == '1':
         return directory_choices(scoped_config(settings_file.active(), _args.get('library_id')),
                                  _args.get('directory'))
     if _args.get('estimate') == '1':
         return _estimate(contract, _args)
+    config = settings_file.active()
+    control = control_for(config)
+    live = contract.library_processing_job.snapshot()
+    live_active = bool(live and live.get('status') in ACTIVE)
+    thread = getattr(contract.library_processing_job, 'thread', None)
+    thread_alive = bool(thread is not None and thread.is_alive())
+    cache_fp = None
+    now = time.monotonic()
+    if not live_active and not thread_alive:
+        control.refresh(force=True)
+        cache_fp = _idle_processing_fingerprint(contract, config, control, live)
+        cached = getattr(contract, '_library_processing_cache', None)
+        if cached is not None and cached[1] == cache_fp and now - cached[0] < _IDLE_PROCESSING_CACHE_TTL:
+            return dict(cached[2])
     state = _current(contract)
     run = _active_run(contract, state) if state.get('status') in ACTIVE else None
     if run is not None:
@@ -165,13 +214,13 @@ def q_library_processing(contract, _args):
             status = control_state['state']
             state['status'] = 'stopping' if status == 'cancelling' else status
     state = decorate(state)
-    control = control_for(settings_file.active())
-    control.refresh(force=True)
+    if live_active or thread_alive:
+        control.refresh(force=True)
     _project_speed(contract, state, run, control)
     state['skip_requested'] = (state.get('status') == 'running' and state.get('current_asset_id') is not None
                                and control.skip_asset_id == state.get('current_asset_id'))
     from .media_processing_policy import metadata_only
-    state['metadata_only'] = metadata_only(settings_file.active().directory('state'))
+    state['metadata_only'] = metadata_only(config.directory('state'))
     from .job_recovery import read
     recovery = read(contract.db_path, 'library-processing')
     if control.job_id == state.get('job_id') and control.cancelled and state.get('status') in ACTIVE:
@@ -179,8 +228,8 @@ def q_library_processing(contract, _args):
     if recovery.get('status') == 'cancelled' and recovery.get('job_id') == state.get('job_id'):
         state.update(status='cancelled', outcome='cancelled', error='')
     _project_pending_issues(contract, state)
-    from .library_new_assets import pending
-    state['new_asset_count'] = len(pending(contract.db_path))
+    from .library_new_assets import pending_count
+    state['new_asset_count'] = pending_count(contract.db_path, contract=contract)
     if state.get('status') not in ACTIVE and recovery.get('status') == 'blocked':
         # 恢复记录带 code 时把原因嵌成同一语言的一句，旧记录只有原文。
         reason = ({"code": recovery['error_code'], "params": recovery.get('error_params') or {}}
@@ -192,10 +241,13 @@ def q_library_processing(contract, _args):
     # 上一趟任务的状态文件里没有这个字段，而它那份完整清单还在磁盘上：按 job_id
     # 推出地址补回去，界面才有得可给。
     if state.get('issue_count') and state.get('job_id') and not state.get('issues_log'):
-        path = issues_path(settings_file.active(), str(state['job_id']))
+        path = issues_path(config, str(state['job_id']))
         if path.is_file():
             state['issues_log'] = str(path)
-    return public_state(state)
+    projected = public_state(state)
+    if cache_fp is not None and projected.get('status') not in ACTIVE:
+        contract._library_processing_cache = (now, cache_fp, projected)
+    return dict(projected)
 
 
 def _request_skip(control, previous, body):

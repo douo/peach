@@ -1120,6 +1120,7 @@ def entity_route(request: Request, name: str,
 @router.api_route("/assets/{item_id}", methods=["GET", "HEAD"])
 @router.api_route("/posts/{item_id}", methods=["GET", "HEAD"])
 @router.api_route("/playlists", methods=["GET", "HEAD"])
+@router.api_route("/shows", methods=["GET", "HEAD"])
 @router.api_route("/performers", methods=["GET", "HEAD"])
 @router.api_route("/creators", methods=["GET", "HEAD"])
 @router.api_route("/studios", methods=["GET", "HEAD"])

@@ -494,7 +494,8 @@
   },
   "libraryPicker": {
     "allLibraries": "全部媒体库",
-    "choose": "选择媒体库"
+    "choose": "选择媒体库",
+    "quickSwitch": "媒体库快速切换"
   },
   "loadingSkeleton": {
     "content": "正在读取内容",
@@ -691,6 +692,7 @@
     "mediaDetails": "媒体记录",
     "performers": "艺人",
     "playlists": "播放列表",
+    "shows": "番组 / 剧集",
     "preferences": "设置",
     "profileFallback": "资料",
     "repair": "修复与迁移",

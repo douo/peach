@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { fmtDur } from '@peach/legacy/core';
 
 import { apiGet } from '../../api';
+import { t } from '../../i18n';
 import './anime-episodes.css';
 
 export interface AnimeEpisodeRow {
@@ -96,21 +97,21 @@ export function AnimeEpisodesPanel({
 
   const quickTarget = data.next_episode || (data.next_up && data.next_up.asset_id !== data.current_asset_id ? data.next_up : null);
   const quickLabel = data.next_episode
-    ? `下一集 · ${data.next_episode.label}`
+    ? t('catalog:animeEpisodes.nextEpisode', { label: data.next_episode.label })
     : quickTarget
-      ? `续播 · ${quickTarget.label}`
+      ? t('catalog:animeEpisodes.resumeEpisode', { label: quickTarget.label })
       : '';
 
   return (
-    <section className="peach-anime-episodes" data-anime-episodes="" aria-label="番剧选集">
+    <section className="peach-anime-episodes" data-anime-episodes="" aria-label={t('catalog:animeEpisodes.panelLabel')}>
       <div className="peach-anime-episodes-head">
         <div className="peach-anime-episodes-heading">
           <h4 className="peach-anime-episodes-title">{data.series_title}</h4>
           <span className="peach-anime-episodes-stats mono">
             {data.main_episodes
-              ? `正片已看 ${data.watched_count ?? 0} / ${data.main_episodes} 集`
-              : `共 ${data.total_episodes ?? 0} 集`}
-            {seasons.length > 1 ? ` · ${seasons.length} 个分组` : ''}
+              ? t('catalog:animeEpisodes.mainProgress', { watched: data.watched_count ?? 0, total: data.main_episodes })
+              : t('catalog:animeEpisodes.totalEpisodes', { count: data.total_episodes ?? 0 })}
+            {seasons.length > 1 ? t('catalog:animeEpisodes.seasonGroupsSuffix', { count: seasons.length }) : ''}
           </span>
         </div>
         <div className="peach-anime-episodes-actions">
@@ -121,7 +122,7 @@ export function AnimeEpisodesPanel({
               data-anime-prev=""
               onClick={() => onSelectEpisode(data.prev_episode!.asset_id, true)}
             >
-              上一集
+              {t('catalog:animeEpisodes.prevEpisode')}
             </button>
           ) : null}
           {quickTarget ? (
@@ -140,13 +141,13 @@ export function AnimeEpisodesPanel({
               checked={autoplayNext}
               onChange={(event) => onToggleAutoplay(event.target.checked)}
             />
-            <span>自动连播</span>
+            <span>{t('catalog:animeEpisodes.autoplayNext')}</span>
           </label>
         </div>
       </div>
 
       {seasons.length > 1 ? (
-        <div className="peach-anime-season-tabs" role="tablist" aria-label="季选择">
+        <div className="peach-anime-season-tabs" role="tablist" aria-label={t('catalog:animeEpisodes.seasonSelect')}>
           {seasons.map((season) => {
             const active = season.season_number === activeSeason.season_number;
             const watchedInSeason = season.episodes.filter((ep) => ep.watched).length;
@@ -189,7 +190,9 @@ export function AnimeEpisodesPanel({
             >
               <span className="peach-anime-ep-top">
                 <span className="peach-anime-ep-badge mono">{ep.label}</span>
-                {ep.watched ? <span className="peach-anime-ep-watched" title="已看">已看</span> : null}
+                {ep.watched
+                  ? <span className="peach-anime-ep-watched" title={t('catalog:animeEpisodes.watched')}>{t('catalog:animeEpisodes.watched')}</span>
+                  : null}
                 {ep.duration && ep.duration > 0 ? (
                   <span className="peach-anime-ep-dur mono">{fmtDur(ep.duration)}</span>
                 ) : null}

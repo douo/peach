@@ -452,15 +452,18 @@ def source_health(request: Request, args: dict[str, str] = Depends(require_auth)
 
 @router.get("/api/libraries")
 def media_library_list(request: Request, args: dict[str, str] = Depends(require_auth)):
-    from . import media_libraries, settings_file
+    from . import anime_series, media_libraries, settings_file
     from .media_sources import cost_for
     config = settings_file.active()
+    libs = media_libraries.libraries(config)
+    series_counts = anime_series.series_counts_by_library(request.app.state.web_contract, config, libs)
     return {"libraries": [{"id": row["id"], "name": row["name"], "icon": row["icon"], "folders": len(row["roots"]),
                            "color": row["color"], "policy": row["policy"], "stages": row["stages"],
                            "roots": [{"root_id": root["root_id"], "location": root["location"]} for root in row["roots"]],
                            "metered": any(cost_for(root['location'], root['root'], config) == 'metered'
-                                          for root in row['roots'])}
-                          for row in media_libraries.libraries(config)]}
+                                          for root in row['roots']),
+                           "series_count": series_counts.get(row["id"], 0)}
+                          for row in libs]}
 
 
 def _own_data_path(raw: str) -> Path | None:

@@ -20,7 +20,11 @@ import { api, esc, icon } from '@peach/legacy/core';
 import { MEDIA_SOURCE_ICONS, wireAnchoredMenu } from '@peach/legacy/ui';
 import { Button } from '@/components/base/buttons/button';
 
-import { orderLibraries, publishLibraries, type LibraryRow } from '../../library-catalog';
+import { currentLibraryId, setCurrentLibrary, subscribeLibrary } from '../../core/library-scope';
+import {
+  fetchLibraries, LIBRARIES_QUERY_KEY, onLibraries, orderLibraries, publishedLibraries, type LibraryRow,
+} from '../../library-catalog';
+import { queryClient } from '../query';
 import { transitionTheme } from '../../theme-transition';
 import { t } from '../../i18n';
 import { useViewGlide } from '../components/use-view-glide';
@@ -134,38 +138,42 @@ function LibraryMark({ glyph }: { glyph: string }) {
   return source?.startsWith('data:') ? <img src={source} alt="" /> : <Icon name={source || glyph} />;
 }
 
-/** 当前选的是哪个媒体库：会话里记的那个 id，空串是全部。 */
-const currentLibrary = () => sessionStorage.getItem('peach.library') || ALL_LIBRARIES;
-
 /** 媒体库切换弹层里的内容：标题、一列媒体库与「管理媒体库」。取回媒体库后顺手把品牌键的名字与记号换成
  *  当前那一个；会话里记的媒体库已经不在了就按同名的那个改记、或回到全部，然后整页重载。 */
 export function LibraryMenu({ chrome, store }: { chrome: SidebarChrome; store: SidebarHost['store'] }) {
-  const [libraries, setLibraries] = useState<readonly LibraryRow[] | null>(null);
+  const [libraries, setLibraries] = useState<readonly LibraryRow[] | null>(() => publishedLibraries());
+  const current = useSyncExternalStore(subscribeLibrary, currentLibraryId);
   const version = useSyncExternalStore(store.subscribe, store.version);
   const rows = useRef<HTMLDivElement | null>(null);
   const pane = useRef<HTMLSpanElement | null>(null);
   const [opened, setOpened] = useState(0);
 
   useEffect(() => {
-    const abort = new AbortController();
-    (api('/api/libraries', { signal: abort.signal }) as Promise<{ libraries: LibraryRow[] }>).then(data => {
-      if (abort.signal.aborted) return;
-      publishLibraries(data.libraries);
-      const selected = currentLibrary();
-      if (selected && !data.libraries.some(row => row.id === selected)) {
-        const matching = data.libraries.filter(row => row.name === selected);
+    const unsubscribe = onLibraries(next => setLibraries(next));
+    let cancelled = false;
+    queryClient.fetchQuery({
+      queryKey: LIBRARIES_QUERY_KEY,
+      queryFn: ({ signal }) => fetchLibraries(signal),
+      staleTime: 0,
+    }).then(list => {
+      if (cancelled) return;
+      const selected = currentLibraryId();
+      if (selected && !list.some(row => row.id === selected)) {
+        const matching = list.filter(row => row.name === selected);
         if (matching.length === 1) sessionStorage.setItem('peach.library', matching[0]!.id);
         else sessionStorage.removeItem('peach.library');
         sessionStorage.removeItem('peach.library-label');
         location.reload();
         return;
       }
-      setLibraries(data.libraries);
-    }).catch(() => { if (!abort.signal.aborted) chrome.libraryMenu.hidden = true });
-    return () => abort.abort();
+      setLibraries(list);
+    }).catch(() => { if (!cancelled) chrome.libraryMenu.hidden = true });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [chrome]);
 
-  const current = currentLibrary();
   const choices: Choice[] | null = libraries ? orderLibraries([
     { id: ALL_LIBRARIES, name: t('shell:libraryPicker.allLibraries'), glyph: 'database' },
     ...libraries.map(row => ({ id: row.id, name: row.name, glyph: row.icon || 'database' })),
@@ -197,11 +205,15 @@ export function LibraryMenu({ chrome, store }: { chrome: SidebarChrome; store: S
 
   /* 指到哪一行玻璃就滑到哪一行，离开这一列滑回当前那一个；`aria-pressed` 全程不动，移过去不是选中。
      同侧栏导航与筛选条是同一块玻璃、同一段位移。 */
-  const glide = useViewGlide(pane, rows, 'button[aria-pressed="true"]', `${opened}:${version}:${choices?.length ?? 0}`, { axis: 'y' });
+  const glide = useViewGlide(pane, rows, 'button[aria-pressed="true"]', `${opened}:${version}:${current}:${choices?.length ?? 0}`, { axis: 'y' });
 
   const pick = (choice: Choice) => {
-    sessionStorage.setItem('peach.library', choice.id);
-    sessionStorage.setItem('peach.library-label', choice.name);
+    chrome.closeLibraryMenu();
+    if (chrome.selectLibrary) {
+      chrome.selectLibrary(choice.id, choice.name);
+      return;
+    }
+    setCurrentLibrary(choice.id, choice.name);
     location.assign('/');
   };
   return createPortal(<>

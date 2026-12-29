@@ -10,11 +10,12 @@ import { $, STATE_ROUTES, api, isCatalogPath, leadingGraphemes } from '../core';
 import { barsContext, detailReturnBarsContext, notifyShell, pageOpens, selectMode, selected, state, writeShell } from './../shell/index';
 import { receiptsState } from './receipts.js';
 import { fetchBars, fetchFacets, fetchTops, fetchTopsPage } from './../catalog-bars';
-import { currentLibraryId } from '../core/library-scope';
+import { currentLibraryId, librarySeed, setCurrentLibrary, setLibraryPortraitKnown } from '../core/library-scope';
+import { queryClient } from '@peach/query';
 import { confirmModal, dissolveValue, fitSkeleton, wireHorizontalScroller } from '../ui-kit';
 import { navigationState, paintSidebar, syncNavigation } from './navigation.js';
 import { disposeStage, mediaState, openEditions, openItem, openMix, openParts, openTok } from './media.js';
-import { cardLayout, homeLayoutActive, javActive, layoutState, setHomeLayout, setJavLayout, showHomeSurfaces } from './layout.js';
+import { cardLayout, closeDrawerAfterNav, homeLayoutActive, javActive, layoutState, setHomeLayout, setJavLayout, showHomeSurfaces } from './layout.js';
 import { selectCardRectangle, selectionState, setSelectMode, toggleSelection } from './selection.js';
 import { javDisplayName, javTitleHtml } from '../core/jav-title';
 import { tagLabel } from '../core/tags';
@@ -39,10 +40,11 @@ import { revealRoutedPage } from './follow.js';
 import { catalogEmpty } from './../catalog-onboarding';
 import { junkRoute } from './../junk-queue';
 import { wallAddress } from '../react/video-wall/wall-route';
-import { restoringPage } from '../history/page-navigation';
+import { peachHistory } from '../history/index';
+import { refreshPageNavigation, requestPageTop, restoringPage } from '../history/page-navigation';
 import { joinList, t as tr } from '../i18n';
 import { confirmBody } from '../react/components/bulk-action';
-export const catalogState = { homeHasFeed: undefined, barsRequestSeq: undefined, barsPendingSeq: undefined, barsRendered: undefined, catalogFilterProps: undefined, catalogFilterMounting: undefined, lastCount: undefined, catalogTagRows: undefined, catalogTopsPages: undefined, initialParams: undefined, resolveSort: undefined, initialCatalogUrl: undefined, initialParam: undefined, HOME_QUERY_KEYS: undefined, searchValueSnapshot: undefined, cancelSearchDissolve: undefined, rememberSearchValue: undefined, clearSearchField: undefined, mixRelatedCache: undefined, reduceMotion: undefined, tagList: undefined, tagPressed: undefined, withTagToggled: undefined, gridHelpers: undefined, gridActions: undefined, topsQueryParams: undefined, facetCountsSeq: undefined, VIEW_PILLS: undefined, catalogViews: undefined, TAGS_FIRST: undefined, catalogOnScreen: undefined, COMBO_LABELS: undefined, hideCatalogCombo: undefined, junkQueueHelpers: undefined, junkQueueActions: undefined };
+export const catalogState = { homeHasFeed: undefined, barsRequestSeq: undefined, barsPendingSeq: undefined, barsRendered: undefined, topsRendered: undefined, reuseLibraryCacheSeq: -1, catalogFilterProps: undefined, catalogFilterMounting: undefined, lastCount: undefined, catalogTagRows: undefined, catalogTopsPages: undefined, initialParams: undefined, resolveSort: undefined, initialCatalogUrl: undefined, initialParam: undefined, HOME_QUERY_KEYS: undefined, searchValueSnapshot: undefined, cancelSearchDissolve: undefined, rememberSearchValue: undefined, clearSearchField: undefined, mixRelatedCache: undefined, reduceMotion: undefined, tagList: undefined, tagPressed: undefined, withTagToggled: undefined, gridHelpers: undefined, gridActions: undefined, topsQueryParams: undefined, facetCountsSeq: undefined, VIEW_PILLS: undefined, catalogViews: undefined, TAGS_FIRST: undefined, catalogOnScreen: undefined, COMBO_LABELS: undefined, hideCatalogCombo: undefined, junkQueueHelpers: undefined, junkQueueActions: undefined };
 
 export function dropOfflineFromDefaultLoc(){
   if(catalogState.initialParams.has('loc'))return;
@@ -54,8 +56,53 @@ export function onlineDefaultLoc(loc) { return defaultLocations(loc,preferencesS
 export function homePath(filters=state) { return pathForCatalog(filters) }
 
 export function resetHomeState() {
-    writeShell(homeCatalogState(resetCatalogFilters(state,preferencesState.appSettings,receiptsState.rollSeed)));
+    writeShell(homeCatalogState(resetCatalogFilters(state,preferencesState.appSettings,()=>librarySeed(currentLibraryId(),receiptsState.rollSeed))));
   }
+
+/** 站内软切媒体库：中止上一库在途请求、保留壳与 TanStack Query 缓存、路由回 `/` 并按目标库稳定 seed 立即刷新。 */
+export function switchLibrary(id, name = ''){
+  const normalizedId = String(id || '').trim();
+  const changed = setCurrentLibrary(normalizedId, name);
+  const alreadyHome = location.pathname === '/' && !location.search;
+  closeDrawerAfterNav();
+  preferencesState.sidebarChrome?.closeLibraryMenu?.();
+  if(!changed && alreadyHome && $('#stats').hidden && $('#index').hidden)return;
+  navigationState.surfaceRequests?.abort();
+  const cancelPrefixes = new Set(['catalog-grid', 'catalog-summary', 'facets', 'tops', 'anime-series-list']);
+  void queryClient.cancelQueries({
+    predicate: query => cancelPrefixes.has(String(query.queryKey[0] || '')),
+    fetchStatus: 'fetching',
+  });
+  if(changed){
+    for(const prefix of [['stats'], ['stats-items'], ['search-recommendations'], ['table-column-filter']]){
+      queryClient.removeQueries({ queryKey: prefix });
+    }
+    catalogState.lastCount = null;
+  }
+  if(selectMode)setSelectMode(false, true);
+  // 切库重置来源 `loc` 筛选为默认在线来源，避免上一库手动筛选的来源残留到目标库。
+  const baseFilters = { ...state, loc: onlineDefaultLoc('local,115') };
+  const nextHome = homeCatalogState(resetCatalogFilters(
+    baseFilters, preferencesState.appSettings, () => librarySeed(normalizedId, receiptsState.rollSeed),
+  ));
+  writeShell({ ...nextHome, barsContext: { type: 'home', filters: nextHome.state }, detailReturnBarsContext: null });
+  refreshPageNavigation();
+  catalogState.clearSearchField();
+  disposeStage(false);
+  releaseManagedRoute($('#stats'), $('#index'));
+  showHomeSurfaces();
+  navigationState.route('/', alreadyHome);
+  // 绑定当前导航序号而非全局布尔，防止快速连切或无关重读误消费缓存复用标记。
+  catalogState.reuseLibraryCacheSeq = peachHistory.navigation.seq;
+  requestPageTop();
+  syncNavigation();
+  window.scrollTo({ top: 0, behavior: 'instant' });
+  void buildBars().catch(error => {
+    const cancelled = error?.name === 'AbortError' || error?.name === 'CancelledError'
+      || error?.constructor?.name === 'CancelledError';
+    if(!cancelled)console.error('切库横条装载失败', error);
+  });
+}
 
 export function goHome(filters=null){
   resetHomeState();
@@ -325,6 +372,7 @@ export function renderBarsLoading(filterState,requestSeq){
   catalogState.barsPendingSeq=requestSeq;
   if(catalogState.catalogFilterProps?.tiers){paintCatalogFilter({tiersPending:true,tiersError:'',state:filterState.state||''});return}
   catalogState.barsRendered='';
+  catalogState.topsRendered='';
   paintCatalogFilter({tiers:null,tiersPending:true,tiersError:'',state:filterState.state||''});
 }
 
@@ -354,13 +402,21 @@ export async function buildBars(){
   const topsStr=catalogState.topsQueryParams(context).toString();
   const facetsPromise=fetchFacets(scopeStr);
   const topsPromise=fetchTops(topsStr,scopeStr);
+  let tiersPainted=false;
   topsPromise.then(topsEarly=>{
     if(requestSeq!==catalogState.barsRequestSeq)return;
+    tiersPainted=true;
+    const topsSig=signature+'\n'+JSON.stringify(topsEarly);
+    if(topsSig===catalogState.topsRendered){
+      paintCatalogFilter({tiersPending:false});
+      return;
+    }
+    catalogState.topsRendered=topsSig;
     rememberRepresentatives(topsEarly.performers);
     rememberRepresentatives(topsEarly.studios);
     catalogState.catalogTopsPages={context,performers:0,studios:0};
     paintCatalogFilter({
-      tiers:{key:String(catalogState.barsRequestSeq),performers:topsEarly.performers.map(tierPerformer),studios:topsEarly.studios.map(tierStudio)},
+      tiers:{key:String(requestSeq),performers:topsEarly.performers.map(tierPerformer),studios:topsEarly.studios.map(tierStudio)},
       tiersPending:false,
       views:catalogState.catalogViews(),state:filterState.state||'',
     });
@@ -369,6 +425,15 @@ export async function buildBars(){
   try{bars=await Promise.all([facetsPromise,topsPromise])}catch(error){releaseBarsPending(requestSeq,error);throw error}
   const [facetData,tops]=bars;
   if(requestSeq!==catalogState.barsRequestSeq){releaseBarsPending(requestSeq);return}
+  if(context.type==='home'&&!javActive()&&!state.state&&!filterState.orient&&!filterState.q
+    &&!filterState.tag&&!filterState.creator&&!filterState.performer&&!filterState.studio
+    &&!filterState.owner&&!filterState.series&&!filterState.browse&&!filterState.translation_missing
+    &&!filterState.region&&!filterState.year&&!filterState.len&&!filterState.dur_min
+    &&!filterState.dur_max&&!filterState.folder&&!filterState.column_filters
+    &&!CATALOG_ANY_KEYS.some(key=>filterState[key])){
+    const hasPortrait=(facetData.orientations||[]).some(row=>row.k===PORTRAIT&&Number(row.n)>0);
+    setLibraryPortraitKnown(activeLib,hasPortrait,filterState.loc||'',filterState.thumb||'');
+  }
   /* 口径和数据都和上一次一样时，画出来的是同一串 HTML。照样赋一次 innerHTML 只换来
      整排头像连 `<img>` 一起重建、重解一遍码，屏幕上就是白闪一下——这一排每一个都是
      一张图。比数据不比时间：详情看上十分钟再回来，取回的多半还是同一份。 */
@@ -384,13 +449,8 @@ export async function buildBars(){
   if(context.type==='home')mediaState.facets=facetData;
   const topTags=facetData.tags||[];
 
-  /* 顶部三层：女优圆头像 / 厂牌 / 内容标签。代表作表只收真能取到头像的那些，筛法见
-     `frontend/src/card-art/representatives.ts`。 */
-  rememberRepresentatives(tops.performers);
-  rememberRepresentatives(tops.studios);
   // 「两排都空」现在只剩全库真的一个人都没有这一种：窄集合已经由 loadTops 退回全库口径。
   const emptyHome=context.type==='home'&&!javActive()&&!state.state&&!state.q&&!facetData.locations.some(row=>row.n>0);
-  catalogState.catalogTopsPages={context,performers:0,studios:0};
   /* 加上去的那几枚排在最前面，按加的先后。它们不一定在抽出来的这一批里，也可能压根不
      在榜上——人是从卡片或详情页点进来的。这一排横着滚，一枚生效的标签落在第三十位跟没
      画出来是一回事：要撤掉刚加的那一条，得先把整排推过去把它找回来。
@@ -407,12 +467,19 @@ export async function buildBars(){
   catalogState.catalogTagRows=appliedTags.concat(pickedTags,tagPool.filter(row=>!pickedKeys.has(row.k)))
     .map(row=>({k:row.k,label:tagLabel(row.k),n:row.n??null}));
   catalogState.barsPendingSeq=0;
-  paintCatalogFilter({
-    tiers:{key:String(catalogState.barsRequestSeq),performers:tops.performers.map(tierPerformer),studios:tops.studios.map(tierStudio)},
+  const filterPatch={
     tiersPending:false,
     empty:emptyHome,tags:catalogTags(filterState),
     views:catalogState.catalogViews(),state:filterState.state||'',
-  });
+  };
+  if(!tiersPainted){
+    catalogState.topsRendered=signature+'\n'+JSON.stringify(tops);
+    rememberRepresentatives(tops.performers);
+    rememberRepresentatives(tops.studios);
+    catalogState.catalogTopsPages={context,performers:0,studios:0};
+    filterPatch.tiers={key:String(requestSeq),performers:tops.performers.map(tierPerformer),studios:tops.studios.map(tierStudio)};
+  }
+  paintCatalogFilter(filterPatch);
   renderCombo();
   /* 侧栏那几组换成这一份聚合：`key` 换了，岛按新的按下态重定各组开合，计数徽标按上一次的值判断弹不弹。 */
   layoutState.sidebarCatalog={kind:'catalog',key:String(++layoutState.sidebarContentSeq),facets:sidebarFacets(facetData,context)};
@@ -423,7 +490,7 @@ export function paintCatalogCount(nextTotal,n){
   mediaState.total=nextTotal;
   /* 「清空回收站」的确认框按这份读数写件数。 */
   if(state.state==='trash')selectionState.trashCount={total: mediaState.total,shown:n};
-  catalogState.lastCount={at:location.pathname+location.search,total:mediaState.total,shown:n};
+  catalogState.lastCount={at:location.pathname+location.search,lib:currentLibraryId(),total:mediaState.total,shown:n};
   paintCatalogFilter({count:{total: mediaState.total,shown:n}});
 }
 
@@ -431,7 +498,7 @@ export function paintCatalogCount(nextTotal,n){
    占位就一直等不到读数。这种时候沿用这个地址上一次报的数，地址变了才回到占位。 */
 export function keptCatalogCount(){
   const kept=catalogState.lastCount;
-  return kept&&kept.at===location.pathname+location.search?{total:kept.total,shown:kept.shown}:null;
+  return kept&&kept.at===location.pathname+location.search&&kept.lib===currentLibraryId()?{total:kept.total,shown:kept.shown}:null;
 }
 
 export function emptyTrash(){
@@ -559,10 +626,12 @@ export function repaintCatalogGrid(){
 
 export function catalogGridProps(){
   const path=decodeURIComponent(location.pathname),home=isCatalogPath(path),trash=state.state==='trash';
+  const reuseLibraryCache=catalogState.reuseLibraryCacheSeq===peachHistory.navigation.seq;
+  if(reuseLibraryCache)catalogState.reuseLibraryCacheSeq=-1;
   return {
     mode:'catalog',helpers:catalogState.gridHelpers,actions:catalogState.gridActions,layout:catalogGridLayout(),
     wall:path==='/wall',
-    restoreNavigation:restoringPage(),
+    restoreNavigation:restoringPage()||reuseLibraryCache,
     selectMode,selected:new Set(selected),seekSeconds:preferencesState.appSettings.seekSeconds,revision:catalogState.controller.revision,
     wireDrag,settled:settleCatalog,
     skeletonHtml:()=>catalogSkeletonHtml(),
@@ -646,7 +715,7 @@ export function junkQueueProps(){
 export function installCatalog7() {
     catalogState.initialParams = new URLSearchParams(location.search);
     catalogState.resolveSort = (sort,dir,fallback=preferencesState.appSettings.defaultSort)=>resolveSort(sort,dir,preferencesState.appSettings,fallback);
-    writeShell(homeCatalogState(initialCatalogFilters(location,preferencesState.appSettings,receiptsState.rollSeed)));
+    writeShell(homeCatalogState(initialCatalogFilters(location,preferencesState.appSettings,()=>librarySeed(currentLibraryId(),receiptsState.rollSeed))));
     catalogState.searchValueSnapshot={text:'',scrollLeft:0};
     catalogState.cancelSearchDissolve=()=>{};
     catalogState.rememberSearchValue=(input=$('#q'))=>{catalogState.searchValueSnapshot={text:input?.value||'',scrollLeft:input?.scrollLeft||0}};
@@ -698,6 +767,7 @@ catalogState.gridActions = {
   openMix:(seedId,anchor)=>openMix(seedId,seedId,true,anchor),
   openEntity:(kind,name)=>openEntity(kind,name),
   openUnowned:()=>goHome({owner:'none'}),
+  openShows:library=>navigationState.navigatePath(library?'/shows?library='+encodeURIComponent(library):'/shows'),
   /* 卡片上的标签是「只看这个标签」，已经在筛它就取消。在哪一屏点就在哪一屏生效。 */
   toggleTag:tag=>{
     commitContextFilter(filters=>{filters.tag=catalogState.tagPressed(filters.tag,tag)?'':tag});

@@ -11,6 +11,7 @@
  * 代次加一，下一次一定真的发请求；路上那一趟照样交给正在等它的调用方。 */
 import { api } from '@peach/legacy/core';
 
+import { clearLibraryPortraitCache } from './core/library-scope';
 import { queryClient } from './query';
 
 /** 同一标签页内保留聚合，写操作与主动刷新通过代次失效。 */
@@ -30,20 +31,21 @@ export type FacetsData = Record<string, unknown>;
    结果为空时（「已标记」常年只有几条），收窄就把整排一并收走了：同一条筛选条上换一格，页面顶上凭空少两层，
    读起来是跳去了另一个页面而不是换了筛选。空了就退回全库口径。这一排点开的是实体页，本来就要离开当前
    状态，它回答的从来不是「这一页里有谁」，而是「接下来去看谁」。续页（壳的 `moreTops`）也走这里。 */
-export async function loadTops(params: string | URLSearchParams): Promise<TopsData> {
+export async function loadTops(params: string | URLSearchParams, signal?: AbortSignal): Promise<TopsData> {
   const query = String(params);
-  const scoped = await api(`/api/tops?${query}`) as TopsData;
+  const init = signal ? { signal } : undefined;
+  const scoped = await api(`/api/tops?${query}`, init) as TopsData;
   const wide = new URLSearchParams(query);
   if (scoped.performers.length || scoped.studios.length || !wide.has('state')) return scoped;
   wide.delete('state');
-  return await api(`/api/tops?${wide}`) as TopsData;
+  return await api(`/api/tops?${wide}`, init) as TopsData;
 }
 
 /** 单独拉取筛选项，避免慢查询拖住快速返回的顶部头像条。 */
 export function fetchFacets(scope: string): Promise<FacetsData> {
   return queryClient.fetchQuery({
     queryKey: facetsKey(scope),
-    queryFn: () => api(`/api/facets${scope ? `?${scope}` : ''}`) as Promise<FacetsData>,
+    queryFn: ({ signal }) => api(`/api/facets${scope ? `?${scope}` : ''}`, { signal }) as Promise<FacetsData>,
     staleTime: BARS_STALE_MS,
   });
 }
@@ -52,7 +54,7 @@ export function fetchFacets(scope: string): Promise<FacetsData> {
 export function fetchTops(topsParams: string, scope: string): Promise<TopsData> {
   return queryClient.fetchQuery({
     queryKey: topsKey(topsParams, scope),
-    queryFn: () => loadTops(topsParams),
+    queryFn: ({ signal }) => loadTops(topsParams, signal),
     staleTime: BARS_STALE_MS,
   });
 }
@@ -66,7 +68,7 @@ export function fetchBars(scope: string, topsParams: string): Promise<[FacetsDat
 export function fetchTopsPage(params: string): Promise<TopsData> {
   return queryClient.fetchQuery({
     queryKey: topsPageKey(params),
-    queryFn: () => loadTops(params),
+    queryFn: ({ signal }) => loadTops(params, signal),
     staleTime: BARS_STALE_MS,
   });
 }
@@ -78,6 +80,7 @@ export function fetchTopsPage(params: string): Promise<TopsData> {
  *  手动刷新就没有真的发请求。旧代次里已经落定的顺手移除，路上那几条回来以后没人再读，到 `gcTime` 回收。 */
 export function dropBars(): void {
   revision += 1;
+  clearLibraryPortraitCache();
   const settled = (query: { state: { fetchStatus: string } }) => query.state.fetchStatus === 'idle';
   queryClient.removeQueries({ queryKey: ['facets'], predicate: settled });
   queryClient.removeQueries({ queryKey: ['tops'], predicate: settled });

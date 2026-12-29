@@ -25,7 +25,7 @@ import { CatalogColumnFilterChips } from '../components/column-filter-chips';
 import { cardRatio, MediaCard, type MediaCardVariant } from '../components/media-card';
 import { MIX_FLIP_FACES, MixCard } from '../components/mix-card';
 import {
-  SHORTS_BATCH, arrangeTiles, catalogCardProps, catalogListScope, catalogParams, catalogQuery, catalogSummary, collapseGroups, entityQuery, latestCatalogPages, mixHasPicture,
+  SHORTS_BATCH, arrangeTiles, catalogCardProps, catalogListScope, catalogParams, catalogQuery, catalogSummary, collapseGroups, entityQuery, latestCatalogPages, latestCatalogSummary, mixHasPicture,
   replaceCatalogItem, shortsBoundaries, shortsParams, splitSections, type GridPage, type ShortsCut, type Tile,
 } from './catalog-grid';
 import type { CatalogGridProps, MediaCardLayout, MediaCardHelpers, MediaItem, MediaPage } from './types';
@@ -34,8 +34,12 @@ import { finiteWallFilters, wallHasCover } from '../video-wall/wall-layout';
 import { wallEmpty } from '../video-wall/wall-empty';
 import { EmptyStateView } from '../components/empty-state';
 import { LibraryCompletionPrompt, meteredPreviewIds, missingPreviewIds } from '../library-processing/library-completion';
-import { AnimeSeriesWall } from '../anime-series/anime-series-wall';
-import { currentLibraryId } from '../../core/library-scope';
+import { LibrarySeriesBanner } from '../anime-series/anime-series-wall';
+import {
+  currentLibraryId, libraryHasPortrait, portraitCacheVersion, setLibraryPortraitKnown,
+  subscribeLibrary, subscribePortraitCache,
+} from '../../core/library-scope';
+import { onLibraries, publishedLibraries, type LibraryRow } from '../../library-catalog';
 import { useCatalogView } from './catalog-view';
 import { queryClient } from '../query';
 import { CatalogListPage } from './catalog-list-page';
@@ -154,9 +158,15 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
   usePlaybackProgress();
   const progressive = !entity && !trash && !props.wall;
   const summaryParams = catalogParams(props.filters || {}, !!props.excludeVertical);
+  const restoredSummary = useMemo(
+    () => (props.restoreNavigation ? latestCatalogSummary(summaryParams, props.revision || 0) : undefined),
+    [summaryParams, props.revision, props.restoreNavigation],
+  );
   const summary = useQuery({
     queryKey: ['catalog-summary', summaryParams, props.revision || 0],
     queryFn: ({ signal }) => catalogSummary(summaryParams, signal),
+    initialData: restoredSummary,
+    staleTime: props.restoreNavigation && restoredSummary ? Infinity : 0,
     enabled: progressive && !!result.data,
   });
 
@@ -273,18 +283,23 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     );
   };
 
-  const activeLib = props.filters?.library || currentLibraryId();
-  const animeWallParam = typeof location !== 'undefined' && new URLSearchParams(location.search).get('anime_wall') === '1';
-  const showAnimeSeriesWall = !entity && !trash && !props.wall && !props.filters?.q && !props.filters?.folder
-    && props.filters?.browse !== 'folders' && (Boolean(activeLib) || animeWallParam);
+  const reactiveLib = useSyncExternalStore(subscribeLibrary, currentLibraryId);
+  const activeLib = props.filters?.library || reactiveLib;
+  const [libraries, setLibraries] = useState<readonly LibraryRow[] | null>(() => publishedLibraries());
+  useEffect(() => {
+    setLibraries(publishedLibraries());
+    return onLibraries(rows => setLibraries(rows));
+  }, []);
+  const activeLibraryRow = activeLib ? libraries?.find(row => row.id === activeLib) ?? null : null;
+  const showSeriesBanner = !entity && !trash && !props.wall && !props.filters?.q && !props.filters?.folder
+    && props.filters?.browse !== 'folders' && Boolean(activeLibraryRow && (activeLibraryRow.series_count ?? 0) > 0);
 
   return (
     <div ref={body} data-media-body="" aria-busy={result.isFetching && !result.isFetchingNextPage}>
-      {showAnimeSeriesWall ? (
-        <AnimeSeriesWall
-          library={activeLib}
-          defaultExpanded={animeWallParam}
-          onOpenSeries={(assetId) => props.actions.open({ id: assetId, medium: 'video' } as MediaItem, body.current || document.body)}
+      {showSeriesBanner && activeLibraryRow ? (
+        <LibrarySeriesBanner
+          library={activeLibraryRow}
+          onOpen={(libraryId) => props.actions.openShows?.(libraryId)}
         />
       ) : null}
       {props.filterBar ? <div className="mb-3">{props.filterBar}</div> : null}
@@ -356,6 +371,18 @@ export function LoadMore({ entity, load, enabled, children }: {
   );
 }
 
+const ALLOWED_BASE_SHORTS_KEYS = new Set([
+  'library', 'loc', 'thumb', 'sort', 'dir', 'seed', 'tag_match', 'exclude_vertical',
+]);
+
+function isUnfilteredLibraryShorts(filters: Readonly<Record<string, string>> | undefined): boolean {
+  if (!filters) return true;
+  for (const [key, value] of Object.entries(filters)) {
+    if (value && !ALLOWED_BASE_SHORTS_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
 /** 竖屏带：每接一页请求一条，落点在这一页新增的那几行之间的行边界上随机取一个。
  *  请求跟着主列表的筛选与排序走；一条都没有、或这一页剪不出行边界，偏移量按遗留层归零或不动。
  *  分卷与版本按主网格同一个开关折叠（`collapseGroups`），一组跨几条带也只留第一次出现的那一张。 */
@@ -363,21 +390,31 @@ function useShortsStrips(
   props: CatalogGridProps, data: InfiniteData<GridPage, number> | undefined,
   tiles: readonly Tile[], pageStarts: readonly number[], body: RefObject<HTMLElement | null>,
 ): ShortsCut[] {
-  type Saved = { cuts: ShortsCut[]; offset: number; handled: number };
+  type Saved = { cuts: ShortsCut[]; offset: number; handled: number; exhausted?: boolean };
   const limit = props.shortsLimit || SHORTS_BATCH;
+  const activeLib = props.filters?.library || currentLibraryId();
+  const filterLoc = props.filters?.loc || '';
+  const filterThumb = props.filters?.thumb || '';
+  const portraitGen = useSyncExternalStore(subscribePortraitCache, portraitCacheVersion);
   const cacheKey = ['catalog-short-layout', catalogParams(props.filters || {}, !!props.excludeVertical), limit];
   const stamp = `${cacheKey[1]}:${limit}:${props.revision}`;
   const create = () => {
     const saved = props.restoreNavigation ? queryClient.getQueryData<Saved>(cacheKey) : undefined;
     const groups = { parts: new Set<string>(), editions: new Set<string>() };
     if (saved) collapseGroups(saved.cuts.flatMap(cut => cut.items), groups, props.groupCollapse !== false);
+    const baseUnfiltered = isUnfilteredLibraryShorts(props.filters);
+    const knownEmpty = baseUnfiltered && libraryHasPortrait(activeLib, filterLoc, filterThumb) === false;
     return { stamp, cuts: saved?.cuts || [], offset: saved?.offset || 0, handled: saved?.handled || 0,
+      exhausted: Boolean(saved?.exhausted) || knownEmpty,
+      inFlight: false,
+      portraitGen,
       groups, controllers: [] as AbortController[] };
   };
   const run = useRef<ReturnType<typeof create> | null>(null);
   if (!run.current) run.current = create();
   const [cutState, setCutState] = useState(() => ({ stamp, cuts: run.current!.cuts }));
   const [arrived, setArrived] = useState<{ stamp: string; page: number; total: number; items: MediaItem[]; more: boolean } | null>(null);
+  const [drainTick, setDrainTick] = useState(0);
   if (run.current.stamp !== stamp) {
     run.current = create();
     setCutState({ stamp, cuts: run.current.cuts });
@@ -385,24 +422,70 @@ function useShortsStrips(
   }
   const own = run.current;
   const cuts = cutState.cuts;
+  const latestPagesRef = useRef(0);
+  latestPagesRef.current = data?.pages.length || 0;
+
+  // 目录失效（如新增入库或手动刷新）清掉了竖屏缓存后，中止在途旧请求、重置 exhausted 并触发重检。
+  useEffect(() => {
+    if (own.portraitGen === portraitGen) return;
+    own.portraitGen = portraitGen;
+    if (own.controllers.length) {
+      own.controllers.forEach(controller => controller.abort());
+      own.controllers = [];
+    }
+    own.inFlight = false;
+    own.exhausted = false;
+    own.handled = Math.min(own.handled, own.cuts.length);
+    setDrainTick(tick => tick + 1);
+  }, [own, portraitGen]);
+
   useEffect(() => () => own.controllers.forEach(controller => controller.abort()), [own]);
   useEffect(() => {
     const pages = data?.pages.length || 0;
-    if (!props.shorts || own.handled >= pages) return;
-    own.handled = pages;
+    if (!props.shorts || own.exhausted || own.inFlight || own.handled >= pages) return;
+    const baseUnfiltered = isUnfilteredLibraryShorts(props.filters);
+    if (baseUnfiltered && libraryHasPortrait(activeLib, filterLoc, filterThumb) === false) {
+      own.exhausted = true;
+      own.handled = pages;
+      return;
+    }
+    const page = own.handled;
+    own.handled = page + 1;
+    own.inFlight = true;
+    const requestGen = own.portraitGen;
     const controller = new AbortController();
     own.controllers.push(controller);
-    const page = pages - 1;
-    apiGet<MediaPage>(`/api/items?${shortsParams(props.filters || {}, own.offset, limit)}`, controller.signal)
+    const requestOffset = own.offset;
+    apiGet<MediaPage>(`/api/items?${shortsParams(props.filters || {}, requestOffset, limit)}`, controller.signal)
       .then((strip) => {
-        if (run.current !== own || controller.signal.aborted) return;
+        if (run.current !== own || controller.signal.aborted || own.portraitGen !== requestGen) return;
+        own.inFlight = false;
         const items = strip.items || [];
-        if (!items.length) { own.offset = 0; return }
-        setArrived({ stamp, page, total: Number(strip.total || 0), items, more: strip.has_more !== false });
+        const total = Number(strip.total || 0);
+        if (!items.length) {
+          own.offset = 0;
+          // 首次或总数为 0 时标记 exhausted，彻底停止后续翻页反复重发相同 portrait 请求。
+          if (requestOffset === 0 || total === 0) {
+            own.exhausted = true;
+            if (baseUnfiltered) setLibraryPortraitKnown(activeLib, false, filterLoc, filterThumb);
+            queryClient.setQueryData<Saved>(cacheKey, {
+              cuts: own.cuts, offset: 0, handled: own.handled, exhausted: true,
+            });
+          } else if (own.handled < latestPagesRef.current) {
+            setDrainTick(tick => tick + 1);
+          }
+          return;
+        }
+        setArrived({ stamp, page, total, items, more: strip.has_more !== false });
+        if (own.handled < latestPagesRef.current) setDrainTick(tick => tick + 1);
       })
-      /* 竖屏带是穿插进来的附加内容，取不到就不插，主列表照常。 */
-      .catch(() => {});
-  }, [data, own]);
+      /* 竖屏带是穿插进来的附加内容，取不到就不插，主列表照常；若期间来了新页则继续排空。 */
+      .catch(() => {
+        if (run.current !== own || controller.signal.aborted || own.portraitGen !== requestGen) return;
+        own.inFlight = false;
+        if (!own.exhausted && own.handled < latestPagesRef.current) setDrainTick(tick => tick + 1);
+      });
+  }, [data, own, activeLib, filterLoc, filterThumb, drainTick]);
   useLayoutEffect(() => {
     if (!arrived || arrived.stamp !== stamp) return;
     setArrived(null);

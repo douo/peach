@@ -46,7 +46,7 @@ from .metadata_policy import SOURCE_SPECS
 from .media_sources import cost_for
 from .regions import UNKNOWN_LABEL_CODE, infer_region, normalize_region, region_label, region_label_code
 from .web_activity import DEFAULT_PROFILE_ID
-from .web_state import WebContract
+from .web_state import WebContract, path_version
 from .western_artwork import artwork_key
 from .user_messages import UserValueError
 from .table_filters import column_filters, range_limits
@@ -845,7 +845,7 @@ def attach_entity_aliases(connection, rows):
 
 
 def attach_avatar_availability(contract: WebContract, rows, key="rep",
-                               flag="has_avatar"):
+                               flag="has_avatar", *, check_accounts: bool = True):
     """给带代表作 id 的行标上「`/avatar` 取不取得到」。
 
     判据要看接触印相在不在盘上，一次批量取路径——逐行查库就是 N+1，顶栏一次 30 行。
@@ -859,7 +859,7 @@ def attach_avatar_availability(contract: WebContract, rows, key="rep",
     ids = sorted({int(row[key]) for row in rows if row.get(key)})
     paths: dict[int, str | None] = {}
     entity_ids = sorted({int(row.get('entity_id') or row.get('id')) for row in rows
-                         if row.get('entity_id') or row.get('id')})
+                         if row.get('entity_id') or row.get('id')}) if check_accounts else []
     accounts: set[int] = set()
     if ids:
         marks = ",".join("?" * len(ids))
@@ -1784,13 +1784,34 @@ def q_tops(contract: WebContract, n=28, jav=False, seed="", state="", page=0, fi
     def read(kind, limit, skip):
         def compute():
             with contract.read_connection() as c:
-                return [{"id": entity_id, "k": k, "n": cnt, "rep": representative}
+                rows = [{"id": entity_id, "k": k, "n": cnt, "rep": representative}
                         for entity_id, k, cnt, representative
                         in c.execute(base, (kind, *folder_params, limit, skip))]
+            # 将标识/实体图/人脸取景与代表作头像可用性放入候选池缓存（按目录 mtime 失效），
+            # 任意 seed 抽样直接命中内存，零 SQLite 与零磁盘 stat。
+            if kind == "studio":
+                for studio in rows:
+                    studio["has_logo"] = contract.has_logo(studio["k"])
+                    studio["logo_version"] = contract.logo_version(studio["k"])
+            elif kind == "performer":
+                for performer in rows:
+                    performer["has_image"] = contract.has_entity_image("performer", performer["id"])
+                    performer["image_version"] = contract.entity_image_version("performer", performer["id"])
+                    performer["avatar_focus"] = contract.avatar_focus("performer", performer["id"])
+            # 顶栏只含 performer / studio（不含 creator），跳过 entity_classification 查询以保持 TOPS_TABLES 闭环。
+            attach_avatar_availability(contract, rows, check_accounts=False)
+            return rows
+
         # 目录筛选的条件已在上面按目录索引展开成 SQL，键里带上它，口径就完整了。
         key = repr(("tops-pool", kind, jav, state, scope, tuple(folder_params), limit, skip))
-        rows = contract.cached_until_changed(key, compute, tables=TOPS_TABLES)
-        # 下面还要往每行补目录索引的标志，不能写进缓存里那一份。
+        dir_inputs = (
+            path_version(contract.avatar_root),
+            path_version(contract.logo_root) if kind == "studio" else None,
+            path_version(contract.marks_root) if kind == "studio" else None,
+            path_version(contract.snapshot_root) if contract.snapshot_root is not None else None,
+        )
+        rows = contract.cached_until_changed(key, compute, *dir_inputs, tables=TOPS_TABLES)
+        # 下面可能被调用方读取修改，复制浅拷贝避免污染缓存对象。
         return [dict(row) for row in rows]
 
     def pick(kind):
@@ -1807,26 +1828,7 @@ def q_tops(contract: WebContract, n=28, jav=False, seed="", state="", page=0, fi
         # 抽完仍按数量排序，免得常见身份被排到末尾。
         return sorted(chosen, key=lambda row: -row["n"])
 
-    out = {}
-    out["performers"] = pick("performer")
-    out["studios"] = pick("studio")
-    # 顶栏那排厂牌小圆片据此决定要不要输出 `<img>`：没装标识就直接首字母垫底。
-    # 判定在库连接之外做，它读的是目录索引而不是账本。
-    for studio in out["studios"]:
-        studio["has_logo"] = contract.has_logo(studio["k"])
-        studio["logo_version"] = contract.logo_version(studio["k"])
-    # 女优那排同理，只是它有两级图：规范实体图优先，取不到才回落到代表作头像。
-    # 两级都要标志，否则第一级空着的那些人会各打一个必然 404 的请求再回落。
-    # 取景与索引页同一份 sidecar、同一个换算。这排圆框只有 64 px，框越小，同一张图
-    # 能无损放大的余量越大，全身站姿照在这里才谈得上看清是谁。
-    for performer in out["performers"]:
-        performer["has_image"] = contract.has_entity_image("performer", performer["id"])
-        performer["image_version"] = contract.entity_image_version("performer", performer["id"])
-        performer["avatar_focus"] = contract.avatar_focus("performer", performer["id"])
-    # 厂牌那排自己不出头像，但两排的 `rep` 都会进前端的 REP 表，卡片头像回落时读的
-    # 就是它——所以两排都得判。
-    attach_avatar_availability(contract, out["performers"] + out["studios"])
-    return out
+    return {"performers": pick("performer"), "studios": pick("studio")}
 
 
 
@@ -1961,8 +1963,10 @@ def q_facets(
             "WHERE a.medium='video' AND a.ctx_orient IS NOT NULL AND a.ctx_orient<>'' " + scope +
             "GROUP BY a.ctx_orient ORDER BY n DESC", scope_params)]
         out["regions"] = region_facet_rows(c.execute(
-            f"SELECT {EFFECTIVE_REGION_SQL} AS k,count(*) AS n FROM asset a "
-            "WHERE a.medium='video' " + scope + "GROUP BY k ORDER BY n DESC",
+            "SELECT k, count(*) AS n FROM ("
+            f"SELECT {EFFECTIVE_REGION_SQL} AS k FROM asset a "
+            "WHERE a.medium='video' " + scope +
+            ") GROUP BY k ORDER BY n DESC",
             scope_params))
         # 先独立筛选资产，避免错误统计让每对实体与视频都执行资产谓词。
         facet_assets = "SELECT a.id FROM asset a WHERE a.medium='video' " + scope

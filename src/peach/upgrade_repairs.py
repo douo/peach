@@ -1009,6 +1009,8 @@ class UpgradeRepairs:
         self._backup: Path | None = None
         self._backup_claims = 0
         self._backup_lock = threading.Lock()
+        self._snapshot_cache: tuple[float, tuple, dict] | None = None
+        self._snapshot_lock = threading.Lock()
 
     def _upgrade_backup(self) -> Path:
         """一次性规则写账本前的整库备份：这次启动里第一条要写的规则备一份，后面的规则共用。
@@ -1071,6 +1073,21 @@ class UpgradeRepairs:
     def snapshot(self) -> dict:
         if not self.available:
             return {'state': 'unavailable', 'items': [], 'available': False}
+        from .web_state import db_change_token, file_stamp
+        db_path = getattr(self.contract, 'db_path', None)
+        cache_key = (
+            self.available,
+            self.error,
+            repr(self.error_phrase),
+            file_stamp(self.receipt),
+            db_change_token(Path(db_path), contract=self.contract) if db_path is not None else None,
+            getattr(self.contract, 'cache_generation', 0),
+        )
+        now = time.monotonic()
+        with self._snapshot_lock:
+            cached = self._snapshot_cache
+            if cached is not None and cached[1] == cache_key and now - cached[0] < 5.0:
+                return dict(cached[2])
         try:
             receipt = _read(self.receipt)
         except (OSError, ValueError, TypeError):
@@ -1097,7 +1114,10 @@ class UpgradeRepairs:
                   'changed': local.get('changed', {}), 'review_count': review},
                  {'id': 'background', **_coded('labels.upgradeRepairs.item.background', key='label'), 'state': state,
                   'pending': active, 'failed': failed, 'deferred': waiting, 'queued': len(queued)}]
-        return {'state': state, 'items': items, 'available': self.available, **self._message(paused)}
+        result = {'state': state, 'items': items, 'available': self.available, **self._message(paused)}
+        with self._snapshot_lock:
+            self._snapshot_cache = (now, cache_key, result)
+        return dict(result)
 
     def _message(self, paused: dict) -> dict:
         """快照里那一句：派发出错或影片补全暂停的原因；`message` 是 zh-CN 原文，旁边带 code。"""
@@ -1113,13 +1133,16 @@ class UpgradeRepairs:
 
         表还没建出来（迁移前）按没有算。
         """
-        try:
-            with self.contract.database.read_connection() as connection:
-                return {row[0]: row[1] for row in connection.execute(
-                    "SELECT CASE WHEN state='failed' AND retry_at IS NULL THEN 'failed' ELSE 'deferred' END,count(*) "
-                    "FROM ledger_upgrade_item WHERE state IN ('failed','deferred') GROUP BY 1")}
-        except sqlite3.OperationalError:
-            return {}
+        def query() -> dict[str, int]:
+            try:
+                with self.contract.database.read_connection() as connection:
+                    return {row[0]: row[1] for row in connection.execute(
+                        "SELECT CASE WHEN state='failed' AND retry_at IS NULL THEN 'failed' ELSE 'deferred' END,count(*) "
+                        "FROM ledger_upgrade_item WHERE state IN ('failed','deferred') GROUP BY 1")}
+            except sqlite3.OperationalError:
+                return {}
+        cached = getattr(self.contract, 'cached_until_changed', None)
+        return cached('upgrade-repairs-item-counts', query, tables=('ledger_upgrade_item',)) if callable(cached) else query()
 
     def _run_states(self, run_ids) -> dict[int, str]:
         """回执里这些任务现在的状态；已清退的不在结果里。

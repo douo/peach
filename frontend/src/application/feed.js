@@ -3,6 +3,7 @@ import { coverImage, remoteCoverUrl } from './../card-art/markup';
 import { feedIdentity } from './../card-art/feed-identity';
 import { coverStateHtml } from './../card-art/cover-state';
 import { $, api, esc, foldName, icon, isCatalogPath } from '../core';
+import { isLocalOnlyUi } from '../core/local-only-ui';
 import { javTitleHtml } from '../core/jav-title';
 import { COVER_FRONT_RATIO } from './../appearance/layout';
 import { catalogState } from './catalog.js';
@@ -110,7 +111,7 @@ export function wireFeedNewRow(row){
 }
 
 /* 首页这一行在不在场：设置里关掉「在首页显示新作」就哪条目录路径上都没有它，骨架也不铺。人物页那一行另走资料页。 */
-export function isFeedNewPath(path){return appSettingsStore().value.feedNewRows!==false&&isCatalogPath(path)&&path!=='/junk-files'}
+export function isFeedNewPath(path){return !isLocalOnlyUi()&&appSettingsStore().value.feedNewRows!==false&&isCatalogPath(path)&&path!=='/junk-files'}
 
 function homeFeedCurrent(){return isFeedNewPath(location.pathname)&&state.browse!=='folders'}
 

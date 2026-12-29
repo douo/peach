@@ -10,13 +10,15 @@ import {
   type ResultUpdatesData,
 } from './activity/tasks';
 import { withBackoff } from '../polling';
+import { clearLibraryPortraitCache } from '../core/library-scope';
+import { refreshLibraries } from '../library-catalog';
 import { queryClient } from './query';
 import { showToast } from './toaster';
 import { t } from '../i18n';
 import { appSettingsStore } from '../appearance/settings';
 import { browserNoticePermission, deliverBrowserNotices, type BrowserNotice } from './browser-notifications';
 
-const CATALOG = ['catalog-grid', 'catalog-folders', 'item', 'item-related', 'item-queue',
+const CATALOG = ['catalog-grid', 'catalog-summary', 'catalog-short-layout', 'anime-series-list', 'libraries', 'catalog-folders', 'item', 'item-related', 'item-queue',
   'entity', 'entity-items', 'entity-photos', 'entity-route', 'index', 'stats',
   'quality-goals', 'duplicates', 'orphan-records', 'trash-summary', 'junk-summary', 'immerse-list'];
 const FOLLOW = ['follow-feed', 'follow-item', 'follow-manage', 'follow', 'entity', 'index'];
@@ -38,7 +40,14 @@ export function createResultRefresher() {
   let running: Promise<void> | null = null;
   return (before: Record<string, string>, next: Record<string, string>): Promise<void> => {
     for (const key of Object.keys(next)) {
-      if (next[key] !== before[key]) for (const head of READINGS[key] || []) pending.add(head);
+      if (next[key] !== before[key]) {
+        if (key === 'catalog') {
+          queryClient.removeQueries({ queryKey: ['catalog-short-layout'] });
+          clearLibraryPortraitCache();
+          void refreshLibraries();
+        }
+        for (const head of READINGS[key] || []) pending.add(head);
+      }
     }
     if (!running && pending.size) {
       running = (async () => {

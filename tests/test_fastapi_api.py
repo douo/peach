@@ -4347,8 +4347,7 @@ class FastApiContractTests(unittest.IsolatedAsyncioTestCase):
                          (b"poster", b"avatar", b"logo", b"snapshot"))
         self.assertEqual(logo.headers["content-type"], "image/png")
         self.assertEqual(logo.headers["cache-control"], "public, no-cache")
-        self.assertEqual(poster.headers["cache-control"],
-                         "private, no-cache")
+        self.assertEqual(poster.headers["cache-control"], "private, no-cache")
         fresh = await self.client.get("/poster?id=1&c=4", headers={
             **headers, "If-None-Match": poster.headers["etag"],
         })

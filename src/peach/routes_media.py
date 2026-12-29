@@ -18,7 +18,9 @@ import logging
 import re
 import threading
 import time
+from collections import OrderedDict
 from contextlib import closing
+from email.utils import formatdate
 from functools import partial
 from dataclasses import replace
 from pathlib import Path
@@ -126,16 +128,24 @@ _FANBOX_IDENTITY_RE = re.compile(r"[A-Za-z0-9_-]{1,80}")
 
 LOGGER = logging.getLogger(__name__)
 
+_IMMUTABLE_CACHE_CONTROL = f"private, max-age={MEDIA_CACHE_SECONDS}, immutable"
 
-def _image_response(request: Request, path: Path, media_type: str | None = None):
-    """固定图片 URL 使用私有缓存，并按文件 ETag 复验。"""
+
+def _versioned_cache_control(request: Request, default: str = "private, no-cache") -> str:
+    """带 `&v=` 内容版本的图片地址可长期不可变缓存；未带版本参数保持原有复验策略。"""
+    return _IMMUTABLE_CACHE_CONTROL if request.query_params.get("v") else default
+
+
+def _image_response(request: Request, path: Path, media_type: str | None = None, *,
+                    cache_control: str = "private, no-cache"):
+    """固定图片 URL 使用私有缓存，并按文件 ETag 复验；带内容版本或指定策略时透传对应 Cache-Control。"""
     from .smb_media import SmbResource
     if isinstance(path, SmbResource):
         from .smb_response import SmbResponse
         return SmbResponse(path, media_type=media_type)
     response = FileResponse(path, media_type=media_type, stat_result=path.stat())
     response.headers.update(MEDIA_SECURITY_HEADERS)
-    response.headers["Cache-Control"] = "private, no-cache"
+    response.headers["Cache-Control"] = cache_control
     if StaticFiles().is_not_modified(response.headers, request.headers):
         return Response(status_code=304, headers={
             **MEDIA_SECURITY_HEADERS,
@@ -804,24 +814,24 @@ def asset_embedded_font(request: Request, id: int, filename: str,
 
 @router.get("/api/assets/{id}/anime-episodes")
 def asset_anime_episodes(request: Request, id: int, args: dict[str, str] = Depends(require_auth)):
-    """返回该资产所属多季番剧的季/集分组、观看进度与连播信息；非番剧返回 is_series=false。"""
+    """返回该资产所属多季番剧的季/集分组、观看进度与连播信息；默认只读连接，非番剧返回 is_series=false。"""
     state = request.app.state
     state.media_engine.asset(id)
-    with closing(state.database.connect(write=True)) as connection:
-        payload = anime_series.episodes_for_asset(connection, id)
+    with state.database.read_connection() as connection:
+        payload = anime_series.episodes_for_asset(connection, id, allow_lazy_sync=False)
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/api/anime/series")
 def anime_series_list(request: Request, library: str = "", args: dict[str, str] = Depends(require_auth)):
-    """列出所有已分组的多季番剧（支持按 library 过滤，附带封面资产 ID 与续播进度）。"""
+    """列出所有已分组的多季番剧（只读连接 + 账本版本与海报目录 mtime 缓存）。"""
+    from . import settings_file
     state = request.app.state
-    with closing(state.database.connect(write=True)) as connection:
-        series = anime_series.list_anime_series(
-            connection,
-            library=library,
-            poster_root=state.web_contract.poster_root,
-        )
+    series = anime_series.cached_list_anime_series(
+        state.web_contract,
+        settings_file.active(),
+        library=library,
+    )
     return JSONResponse({"series": series}, headers={"Cache-Control": "no-store"})
 
 
@@ -830,6 +840,7 @@ def anime_series_sync(request: Request, args: dict[str, str] = Depends(require_a
     """触发重建多季番剧季/集扩展表（只读扫描媒体路径，不改源文件）。"""
     with closing(request.app.state.database.connect(write=True)) as connection:
         summary = anime_series.sync_anime_episodes(connection)
+    request.app.state.web_contract.cache_bust()
     return JSONResponse({"ok": True, **summary}, headers={"Cache-Control": "no-store"})
 
 
@@ -931,13 +942,18 @@ def sample_image(request: Request, code: str = "", n: int = 0,
 @router.api_route("/poster", methods=["GET", "HEAD"])
 def poster(request: Request, id: int, c: int = 4, args: dict[str, str] = Depends(require_auth)):
     """作品卡的预览格。取不到时 `reason_code` 交出卡在哪一步（`errors.previews.*`），卡片据此写原因、
-    决定给哪颗按钮；`reason` 是同一步的协议值，留给还按它认的旧页面。"""
+    决定给哪颗按钮；`reason` 是同一步的协议值，留给还按它认的旧页面。
+
+    始终经 `preview_service.poster` 核验资产存在性、`.rule` 边车与源快照指纹；
+    未带 `&v=` 的海报保持 `private, no-cache`（按 ETag 304 复验），带 `&v=` 版本化地址返回长期不可变缓存。
+    """
+    state = request.app.state
     try:
-        path = request.app.state.preview_service.poster(id, c)
+        path = state.preview_service.poster(id, c)
     except PreviewUnavailable as exc:
         return JSONResponse({"error": "unavailable", "reason": exc.reason, "reason_code": exc.code,
                              "reason_params": exc.params}, status_code=404)
-    return _image_response(request, path, media_type="image/jpeg")
+    return _image_response(request, path, media_type="image/jpeg", cache_control=_versioned_cache_control(request))
 
 
 @router.api_route("/timeline", methods=["GET", "HEAD"])
@@ -992,13 +1008,14 @@ def cover(request: Request, code: str = "", thumb: int = 0, front: int = 0,
         key = f"{key}.{jav_poster_crop.FRONT_DIRECTORY}"
         if not path.is_file():
             return JSONResponse({"error": "no cover"}, status_code=404)
+    cache_control = _versioned_cache_control(request)
     if thumb:
         state = request.app.state
         service = state.cover_small_thumb_service if thumb == 2 else state.cover_thumb_service
         derived = service.thumbnail(key, path)
         if derived is not None:
-            return _image_response(request, derived, media_type=ENTITY_THUMB_TYPE)
-    return _image_response(request, path, media_type="image/jpeg")
+            return _image_response(request, derived, media_type=ENTITY_THUMB_TYPE, cache_control=cache_control)
+    return _image_response(request, path, media_type="image/jpeg", cache_control=cache_control)
 
 
 @router.post("/api/cover-crop")
@@ -1636,11 +1653,13 @@ def logo(request: Request, studio: str = "", variant: str = "",
         path, content_type = request.app.state.preview_service.logo(studio, variant)
     except PreviewUnavailable:
         return JSONResponse({"error": "unavailable"}, status_code=404)
-    response = FileResponse(path, media_type=content_type)
-    # Logo 可以缓存，但文件会在人工批准或重新归一后原地替换。固定 URL 若缓存
-    # 一整天，浏览器会继续显示旧图；no-cache 会复用本地副本并用 ETag 重验。
-    response.headers["Cache-Control"] = "public, no-cache"
-    return response
+    # 带 `&v=` 内容版本时长期不可变缓存；未带版本参数仍按 public, no-cache 用 ETag 重验。
+    return _image_response(
+        request,
+        path,
+        media_type=content_type,
+        cache_control=_versioned_cache_control(request, "public, no-cache"),
+    )
 
 
 def _site_mark_response(state, url: str, root: Path, *, allow_fetch: bool = True):
@@ -1803,7 +1822,7 @@ def entity_image(request: Request, kind: str, id: int, thumb: int = 0,
         derived = state.entity_thumb_service.thumbnail(entity_image_key(kind, id), path)
         if derived is not None:
             path, content_type = derived, ENTITY_THUMB_TYPE
-    return _image_response(request, path, media_type=content_type)
+    return _image_response(request, path, media_type=content_type, cache_control=_versioned_cache_control(request))
 
 
 def current_entity_id(contract, entity_id: int) -> int:

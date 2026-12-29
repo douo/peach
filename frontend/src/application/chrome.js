@@ -2,6 +2,7 @@
 import { applicationEffects } from './effects';
 import { closeAnchoredMenu, wireAnchoredMenu } from '../ui-kit';
 import { narrowShell, openDrawer, openSettings } from './layout.js';
+import { switchLibrary } from './catalog.js';
 import { openConfigurationSection } from './playlists.js';
 import { preferencesState } from './preferences.js';
 import { applyTheme } from './../appearance/theme';
@@ -83,6 +84,7 @@ void loadGlowPicker({root:glowPicker,store:preferencesState.settingsStore,openDe
 const previousChrome=preferencesState.sidebarChrome;
 preferencesState.sidebarChrome={foot:boardFoot,settings:document.querySelector('#settingsBtn'),glowMenu:glowPicker,libraryMenu:libraryPicker,brand:boardBrand,
   closeLibraryMenu:()=>libraryFloating.setOpen(false),
+  selectLibrary:(id,name)=>switchLibrary(id,name),
   manageLibraries:()=>{libraryFloating.setOpen(false);openDrawer(false);openConfigurationSection('library')},
   setTheme:mode=>{preferencesState.appSettings.theme=mode;preferencesState.saveSettings();applyTheme()}};
 effects.own(()=>{preferencesState.sidebarChrome=previousChrome});

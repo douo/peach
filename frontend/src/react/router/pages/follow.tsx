@@ -19,10 +19,15 @@
  * 两个元素卸下时都不收页面：换到管理区、索引页时由它们认领表面收掉；资料页压过来时壳只藏起 `#stats`，回来还要
  * 接着用。 */
 import { useContext, useEffect, useRef, useSyncExternalStore } from 'react';
+import { useLocation } from 'react-router';
 
-import { managedEntry, openManagedRoute, peachHistory, updateManagedRoute } from '@peach/history';
+import { isOverlayPath, managedEntry, openManagedRoute, peachHistory, updateManagedRoute } from '@peach/history';
 import { playlistsRevision, subscribeShell } from '@peach/shell';
-import { pageNavigationReady, rememberPageState, restoredPageState } from '../../../history/page-navigation';
+import {
+  pageNavigationReady, rememberPageState, restoredPageState, settlePageNavigation,
+} from '../../../history/page-navigation';
+import { animeSeriesListKey, shouldFetchShows } from '../../anime-series/anime-series-wall';
+import { publishedLibraries } from '../../../library-catalog';
 import { followFeedQuery, type FollowFeedProps } from '../../follow-feed/follow-feed';
 import { queryClient } from '../../query';
 import { managementSkeletonHtml, paintManagementPlaceholder } from '../../../management-placeholder';
@@ -119,5 +124,58 @@ export function PlaylistsMatch() {
   usePageOpen(useOpenEpoch(), (_fresh, live) => {
     if (actions) void openPlaylists(actions, live);
   }, { shown: () => { const stats = statsHost(); return playlistsShown(stats) && !stats.hidden } });
+  return null;
+}
+
+/* ── 番组 / 剧集合集 ── */
+
+function showsShown(stats: HTMLElement | null): stats is HTMLElement {
+  const entry = stats ? managedEntry(stats) : null;
+  return !!entry && entry.path === '/shows' && entry.host.isConnected;
+}
+
+async function openShows(actions: ShellActions, live: () => boolean) {
+  const stats = statsHost();
+  if (!stats) return;
+  const library = new URLSearchParams(window.location.search).get('library') || '';
+  const claim = () => actions.surfaceChanged('shows', '/shows');
+  const needsFetch = shouldFetchShows(library, publishedLibraries());
+  const cached = !needsFetch || queryClient.getQueryData(animeSeriesListKey('')) !== undefined;
+  if (!cached) {
+    claim();
+    paintManagementPlaceholder(stats, managementSkeletonHtml('/shows', { followLayout: '', followSort: '', followDir: '' }));
+    void pageNavigationReady(live, stats, { pending: true });
+  }
+  await openManagedRoute('/shows', { library }, {
+    container: stats, isCurrent: live, beforePlace: cached ? claim : undefined,
+  });
+  if (live()) void pageNavigationReady(live);
+}
+
+/** 专属番组 / 剧集合集视图的路由元素：监听 location 变化同步库筛选 Tab 并结算同页导航锚定。 */
+export function ShowsMatch() {
+  const actions = useContext(ShellActionsContext);
+  const epoch = useOpenEpoch();
+  const location = useLocation();
+  const covered = isOverlayPath(peachHistory.navigation.location.pathname);
+  const { seq } = peachHistory.navigation;
+  const settled = useRef({ epoch, seq });
+
+  usePageOpen(epoch, (_fresh, live) => {
+    if (actions) void openShows(actions, live);
+  }, { shown: () => { const stats = statsHost(); return showsShown(stats) && !stats.hidden } });
+
+  useEffect(() => {
+    const previous = settled.current;
+    settled.current = { epoch, seq };
+    if (covered || previous.epoch !== epoch || previous.seq === seq) return;
+    const stats = statsHost();
+    if (showsShown(stats)) {
+      const library = new URLSearchParams(location.search).get('library') || '';
+      updateManagedRoute(stats, { library });
+      settlePageNavigation();
+    }
+  }, [epoch, seq, covered, location.search]);
+
   return null;
 }

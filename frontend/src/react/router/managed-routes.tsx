@@ -17,6 +17,7 @@ import { javDisplayName, javTitleHtml } from '@peach/legacy/jav-title';
 import { tagLabel } from '@peach/legacy/tags';
 
 import { prefetchActivity } from '../activity/tasks';
+import { prefetchShows, ShowsPage } from '../anime-series/anime-series-wall';
 import { BatchDockSurface } from '../batch-dock/batch-dock-island';
 import type { DataCleanupSection, LibraryProcessingProps } from '../bundle';
 import { CatalogFilterPage } from '../catalog-filter/catalog-filter-page';
@@ -57,7 +58,7 @@ import { StageSurface } from '../stage/stage';
 import { prefetchStats } from '../stats/stats';
 import { DEFAULT_WINDOW, prefetchTaste } from '../taste/taste';
 import { CatalogMatch } from './pages/catalog';
-import { FollowMatch, PlaylistsMatch } from './pages/follow';
+import { FollowMatch, PlaylistsMatch, ShowsMatch } from './pages/follow';
 import { ImmerseMatch } from './pages/immerse';
 import { EntityMatch, IndexMatch } from './pages/index-entity';
 import { ManagedMatch, ResourceSyncRedirect } from './pages/managed';
@@ -301,6 +302,11 @@ export const BROWSE_ROUTES: BrowseRouteTable = {
       return <PlaylistsPage revision={open.revision} openPlaylist={actions.openPlaylist} openEntity={actions.openEntity}
         canFlip={actions.canFlip} toast={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} />;
     },
+  },
+  '/shows': {
+    element: <ShowsMatch />,
+    prefetch: (open, signal) => prefetchShows(signal, open.library),
+    page: (open, actions) => <ShowsPage initialLibrary={open.library} openItem={actions.openItem} />,
   },
   '/follow': {
     element: <FollowMatch />,

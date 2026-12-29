@@ -47,7 +47,7 @@ from .media import normalized_path
 # `previews` 是取图那一侧，不是 web 域处理器：依赖方向仍然只有一个走法。落盘名的
 # 规则必须和 `/logo` 用的是同一个函数，否则可用性判定迟早和取图对不上。
 from .previews import ENTITY_IMAGE_KINDS, LOGO_VARIANTS, entity_image_key, logo_key
-from .repository import LedgerDatabase, writing_in_background
+from .repository import LedgerDatabase, readonly_uri, writing_in_background
 from .task_runs import TaskRunStore
 
 LOGGER = logging.getLogger(__name__)
@@ -114,6 +114,101 @@ def path_version(path: Path) -> int | None:
         return path.stat().st_mtime_ns
     except OSError:
         return None
+
+
+def file_stamp(path: Path) -> tuple[int, int] | None:
+    """单个文件的 `(mtime_ns, size)` 指纹；不存在返回 None。"""
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+_DB_OBSERVER_LOCK = threading.Lock()
+# 每个绝对路径保留一条只读 SQLite observer 连接，仅用于执行 PRAGMA data_version 检测跨连接/跨进程写入；
+# 绝不使用 Python open()/close() 直接读取活跃 .db/.wal/.shm 文件，避免破坏 POSIX 文件锁。
+_DB_OBSERVERS: dict[str, tuple[tuple[int, int], int, sqlite3.Connection]] = {}
+_DB_OBSERVER_EPOCH = 0
+_UNTRACKED_GEN = object()
+
+
+def close_db_observer(db_path: Path | None = None) -> None:
+    """关闭指定路径（或全部）只读 observer 连接。"""
+    with _DB_OBSERVER_LOCK:
+        if db_path is None:
+            for _ident, _epoch, conn in _DB_OBSERVERS.values():
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            _DB_OBSERVERS.clear()
+            return
+        key = str(Path(db_path).resolve())
+        entry = _DB_OBSERVERS.pop(key, None)
+        if entry is not None:
+            try:
+                entry[2].close()
+            except sqlite3.Error:
+                pass
+
+
+def db_change_token(db_path: Path, *, contract=None) -> tuple | None:
+    """使用持久只读 SQLite 连接的 `PRAGMA data_version` 检测跨连接/跨进程数据库变更。
+
+    只对数据库路径执行 `os.stat()`（不打开文件描述符，不触碰 POSIX 锁）核对 `(st_dev, st_ino)`；
+    文件被替换或重建时自动重开 observer 连接并递增 epoch。
+    """
+    global _DB_OBSERVER_EPOCH
+    resolved = Path(db_path).resolve()
+    try:
+        st = resolved.stat()
+    except OSError:
+        close_db_observer(resolved)
+        return None
+    ident = (st.st_dev, st.st_ino)
+    key = str(resolved)
+    cache_gen = getattr(contract, "cache_generation", 0) if contract is not None else 0
+    with _DB_OBSERVER_LOCK:
+        entry = _DB_OBSERVERS.get(key)
+        conn: sqlite3.Connection | None = None
+        epoch = 0
+        if entry is not None and entry[0] == ident:
+            epoch, conn = entry[1], entry[2]
+        else:
+            if entry is not None:
+                try:
+                    entry[2].close()
+                except sqlite3.Error:
+                    pass
+                _DB_OBSERVERS.pop(key, None)
+            try:
+                conn = sqlite3.connect(
+                    readonly_uri(resolved), uri=True, timeout=5, check_same_thread=False,
+                )
+            except sqlite3.Error:
+                return None
+            _DB_OBSERVER_EPOCH += 1
+            epoch = _DB_OBSERVER_EPOCH
+            if len(_DB_OBSERVERS) >= 32:
+                oldest_key = next(iter(_DB_OBSERVERS))
+                old_entry = _DB_OBSERVERS.pop(oldest_key)
+                try:
+                    old_entry[2].close()
+                except sqlite3.Error:
+                    pass
+            _DB_OBSERVERS[key] = (ident, epoch, conn)
+        try:
+            row = conn.execute("PRAGMA data_version").fetchone()
+            data_version = int(row[0]) if row else 0
+        except sqlite3.Error:
+            _DB_OBSERVERS.pop(key, None)
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            return None
+    return (epoch, data_version, cache_gen)
 
 
 class WebContract:
@@ -355,19 +450,23 @@ class WebContract:
         后台任务每几秒提交一次时，不按版本核验的结果几乎存不住，算得比提交间隔慢的永远写不进。
         """
         now = time.monotonic()
-        version = None
-        if tables is not None:
-            revision = self.ledger_revision(tables)
-            version = None if revision is None else (revision, *inputs)
+        with self.cache_lock:
+            generation = self.cache_generation
+        tracked = False
+        revision = self.ledger_revision(tables) if tables is not None else None
+        if revision is not None:
+            version = (revision, *inputs)
+            tracked = True
+        else:
+            version = (_UNTRACKED_GEN, generation, *inputs)
         with self.cache_lock:
             hit = self.keyed_cache.get(key)
             if hit and now - hit[0] < ttl and hit[1] == version:
                 self.keyed_cache.move_to_end(key)
                 return hit[2]
-            generation = self.cache_generation
         value = fn()
         with self.cache_lock:
-            if generation == self.cache_generation or version is not None:
+            if tracked or generation == self.cache_generation:
                 self.keyed_cache[key] = (now, version, value)
                 self.keyed_cache.move_to_end(key)
                 while len(self.keyed_cache) > maxsize:
@@ -540,14 +639,20 @@ class WebContract:
         self.followups.stop()
         if self._stale_refresher is not None:
             self._stale_refresher.shutdown(wait=False, cancel_futures=True)
+        anime_thread = getattr(self, "_anime_init_thread", None)
+        if anime_thread is not None and anime_thread.is_alive():
+            anime_thread.join(timeout=2.0)
+        close_db_observer(self.db_path)
 
     def cache_bust(self):
         with self.cache_lock:
             self.cache = OrderedDict((key, value) for key, value in self.cache.items()
                                      if key in self.revision_cache_keys)
-            # 按版本核验的那几条留着：版本没变就还是对的，变了下一次读自然重算。
-            self.keyed_cache = OrderedDict((key, value) for key, value in self.keyed_cache.items()
-                                           if value[1] is not None)
+            # 按版本核验的那几条留着：版本没变就还是对的，变了下一次读自然重算；未接入版本追踪的条目立即淘汰。
+            self.keyed_cache = OrderedDict(
+                (key, value) for key, value in self.keyed_cache.items()
+                if value[1] is not None and value[1][0] is not _UNTRACKED_GEN
+            )
             # 在途计算靠这个数认出「我出发之后缓存失效过」，从而放弃写回。
             self.cache_generation += 1
             # 前台写入之后，出发更早的那份缓存不许再先回旧值：写的人要立刻看到自己写的。
@@ -1017,6 +1122,33 @@ class WebContract:
         except (OSError, ValueError):
             return None
         return avatar_face.focus_hint(data)
+
+    def poster_cell4_versions(self) -> dict[int, str]:
+        """海报缓存目录中已存在的 `*_4.jpg` 资产 ID -> 文件修改时间版本映射，按目录 mtime 缓存。"""
+        return self._directory_index("poster-cell4-versions", self.poster_root, self._scan_poster_cell4_versions,
+                                     ttl=math.inf)
+
+    def poster_cell4_ids(self) -> frozenset[int]:
+        """海报缓存目录中已存在的 `*_4.jpg` 资产 ID 集合，按目录 mtime 缓存，避免逐集调用 `is_file()`。"""
+        return frozenset(self.poster_cell4_versions())
+
+    def _scan_poster_cell4_versions(self) -> dict[int, str]:
+        versions: dict[int, str] = {}
+        try:
+            with os.scandir(self.poster_root) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith("_4.jpg"):
+                        continue
+                    stem = name[:-6]
+                    if stem.isdigit():
+                        try:
+                            versions[int(stem)] = f"{entry.stat().st_mtime_ns:x}"
+                        except OSError:
+                            versions[int(stem)] = ""
+        except OSError:
+            return {}
+        return versions
 
     def has_fts(self) -> bool:
         if self._fts_available is None:

@@ -401,7 +401,8 @@ def _prune_ledger_backups(settings: PeachSettings) -> None:
     threading.Thread(target=prune, name='PeachLedgerBackupPrune', daemon=True).start()
 
 
-def _start_ledger_services(settings: PeachSettings, contract, services, migration: LedgerMigration | None = None) -> bool:
+def _start_ledger_services(settings: PeachSettings, contract, services, migration: LedgerMigration | None = None,
+                           *, writer: bool = True) -> bool:
     """只读核对当前账本后，恢复任务并启动依赖账本的后台服务。
 
     结构待迁移的写入端先整份备份再迁移；`migration` 记下进行中与失败，供请求闸门与状态接口读。
@@ -434,6 +435,16 @@ def _start_ledger_services(settings: PeachSettings, contract, services, migratio
         LOGGER.warning("Database not ready; background tasks that need it stay stopped (database: %s; schema: %s). Restart the service once the database is ready.",
                        status["database"], status["schema"])
         return False
+    if writer:
+        from . import anime_series, nas_mode
+        try:
+            with contract.database.write_transaction(notify=False) as conn:
+                nas_mode.ensure_perf_indexes(conn)
+                anime_series.ensure_schema(conn)
+        except Exception:
+            LOGGER.debug("Optional startup index/extension schema init failed", exc_info=True)
+        else:
+            anime_series.schedule_initial_sync_if_empty(contract)
     if repairs is not None and repairs.available:
         _prune_ledger_backups(settings)
     if repairs is not None:
@@ -574,12 +585,6 @@ def _configure_upgrade_repairs(settings, contract, sync):
     if enabled:
         from .runtime_prepare import configured_ledger_writer
         enabled, _reason = configured_ledger_writer(config)
-    if _writer(sync) and settings.configured and settings.db_path.is_file():
-        try:
-            with contract.database.write_transaction(notify=False) as conn:
-                nas_mode.ensure_perf_indexes(conn)
-        except Exception:
-            pass
     service = UpgradeRepairs(contract, available=enabled, config=config)
     contract.upgrade_config, contract.upgrade_repairs = config, service
     return service
@@ -595,9 +600,10 @@ class _LedgerActivation:
 
     结构待迁移时服务先开始监听，备份与迁移在后台做，期间需要账本的请求由 `LedgerMigrationGate` 挡下。"""
 
-    def __init__(self, app, settings, contract, services, automatic_updates, sharing):
+    def __init__(self, app, settings, contract, services, automatic_updates, sharing, *, writer: bool = True):
         self.app, self.settings, self.contract = app, settings, contract
         self.services, self.automatic_updates, self.sharing = services, automatic_updates, sharing
+        self.writer = writer
         if getattr(app.state, "ledger_migration", None) is None:
             app.state.ledger_migration = LedgerMigration()
         self.migration = app.state.ledger_migration
@@ -641,7 +647,7 @@ class _LedgerActivation:
             if self.stopping.is_set() or self.app.state.ledger_background_ready:
                 return self.app.state.ledger_background_ready
             ready = await asyncio.to_thread(_start_ledger_services, self.settings, self.contract, self.services,
-                                            self.migration)
+                                            self.migration, writer=self.writer)
             self.app.state.ledger_background_ready = ready
             if not self.automatic_started:
                 self.automatic_updates.start()
@@ -957,7 +963,8 @@ def create_app(
         tunnel_startup = asyncio.create_task(asyncio.to_thread(_start_tunnel, settings, tunnel_manager))
         services = (seed_sharing, follow_scheduler, feed_scheduler, push_discovery, downloads, recovery_service, jav_browser, upgrade_repairs,
                     follow_backfill, _app.state.cover_repair)
-        activation = _LedgerActivation(_app, settings, contract, services, automatic_updates, sharing)
+        activation = _LedgerActivation(_app, settings, contract, services, automatic_updates, sharing,
+                                       writer=_writer(sync))
         _app.state.ledger_activation = activation
         ledger_ready = await _activate_startup_ledger(activation, settings.configured)
         mount_report = None

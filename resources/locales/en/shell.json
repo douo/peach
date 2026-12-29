@@ -540,7 +540,8 @@
   },
   "libraryPicker": {
     "allLibraries": "All libraries",
-    "choose": "Choose library"
+    "choose": "Choose library",
+    "quickSwitch": "Quick library switch"
   },
   "loadingSkeleton": {
     "content": "Loading content",
@@ -752,6 +753,7 @@
     "mediaDetails": "Media details",
     "performers": "Performers",
     "playlists": "Playlists",
+    "shows": "Shows",
     "preferences": "Preferences",
     "profileFallback": "Profile",
     "repair": "Repairs",

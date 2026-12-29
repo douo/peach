@@ -486,6 +486,10 @@ def ingest_path(
         from .library_new_assets import enqueue
         enqueue(connection, inserted_ids)
         connection.commit()
+        if new and medium == 'video':
+            from . import anime_series
+            if anime_series._has_anime_table(connection):
+                anime_series.sync_anime_episodes(connection, asset_ids=[asset_id])
         if location == 'local' and new:
             from .loudness_background import LoudnessQueue
             LoudnessQueue(db_path).enqueue_assets(connection, inserted_ids)
@@ -955,6 +959,10 @@ def _scan_location(
         acquired = len(wants.reconcile(connection, new_ids))
         folder_rules.apply_new(connection, new_ids)
         connection.commit()
+        if new_ids:
+            from . import anime_series
+            if anime_series._has_anime_table(connection):
+                anime_series.sync_anime_episodes(connection)
         timings.record('ledger_finalize', writing)
         gone = 0 if new_only else connection.execute(
             "SELECT COUNT(*) FROM asset a WHERE " + scope + " AND a.last_seen<?",

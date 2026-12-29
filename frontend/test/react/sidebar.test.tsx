@@ -470,16 +470,18 @@ describe('筛选分组', async () => {
 });
 
 describe('常驻组件', () => {
-  it('句柄 render 与 navChanged 返回时 DOM 已画好，不等下一次渲染', async () => {
+  it('navChanged 同步提交按下态，render 批量更新不阻塞主线程', async () => {
     const { scroll, api, press } = await setup();
-    /* 不包 act：act 会把 flushSync 推到它结束时，看不出句柄自己同步没有。 */
+    /* 不包 act：验证 navChanged 为玻璃滑动过渡同步提交 DOM，而普通 render 走批量更新。 */
     (globalThis as ActFlag).IS_REACT_ACT_ENVIRONMENT = false;
-    api.render({ content: { kind: 'catalog', key: '1', facets: facets() }, filters: { tag: 'a' }, latest: null });
-    expect(chipOf(scroll, 'tag', 'a')!.getAttribute('aria-pressed')).toBe('true');
     press('unseen');
     api.navChanged();
     expect(scroll.querySelector('[data-nav="unseen"]')!.getAttribute('aria-pressed')).toBe('true');
     expect(scroll.querySelector('[data-nav=""]')!.getAttribute('aria-pressed')).toBe('false');
+    api.render({ content: { kind: 'catalog', key: '1', facets: facets() }, filters: { tag: 'a' }, latest: null });
+    await vi.waitFor(() => {
+      expect(chipOf(scroll, 'tag', 'a')?.getAttribute('aria-pressed')).toBe('true');
+    });
   });
 
   it('壳挪进标题行的品牌与开合键经重画、换按下态与重排仍是挪进去的那两个节点', async () => {

@@ -12,6 +12,7 @@ import type { InfiniteData, QueryKey } from '@tanstack/react-query';
 
 import { apiGet } from '../../api';
 import { readColumnFilters } from '../../column-filters';
+import { currentLibraryId } from '../../core/library-scope';
 import { javImageKind } from '../../jav-artwork';
 import type { CatalogGridProps, MediaItem, MediaPage } from './types';
 import { queryClient } from '../query';
@@ -22,6 +23,8 @@ import { getCatalogListPosition } from './catalog-list-position';
 export const SHORTS_BATCH = 18;
 /** Mix 卡插在每一页的这一位，也就是第 8 张。 */
 export const MIX_SLOT = 7;
+/** 首屏首批下限，避免 6 张卡片落地后 19ms 立即触发第 2 页 `limit=60` 并发争抢。 */
+export const MIN_FIRST_CATALOG_BATCH = 24;
 
 /** 一页的结果，外加第一页为空时「整个馆藏是不是空的」：空态据此说「还没有作品」还是
  *  「没有符合的」。 */
@@ -35,6 +38,10 @@ export interface GridPage extends MediaPage {
  *  竖屏带承接竖屏，搜索和显式筛了竖屏的时候不排除。 */
 export function catalogParams(filters: Readonly<Record<string, string>>, excludeVertical: boolean): string {
   const params = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
+  if (!params.has('library')) {
+    const library = currentLibraryId();
+    if (library) params.set('library', library);
+  }
   if (excludeVertical) params.set('exclude_vertical', '1');
   return params.toString();
 }
@@ -96,21 +103,33 @@ export function visibleCatalogBatch(columns: number, room: number, cardHeight: n
   return Math.max(1, Math.min(maximum, Math.max(1, columns) * Math.max(1, Math.ceil((room + gap) / (cardHeight + gap)))));
 }
 
-function firstCatalogBatch(maximum: number): number {
+export function firstCatalogBatch(maximum: number): number {
+  const floor = Math.min(maximum, MIN_FIRST_CATALOG_BATCH);
   const grid = document.querySelector<HTMLElement>('#grid .skeletonpanel[data-fill]>div, #grid [data-media-grid]');
   const first = grid?.firstElementChild;
-  if (!grid || !first) return Math.min(maximum, 18);
+  if (!grid || !first) return floor;
   const style = getComputedStyle(grid);
   const height = first.getBoundingClientRect().height;
-  if (!height || style.display !== 'grid') return Math.min(maximum, 18);
-  return visibleCatalogBatch(style.gridTemplateColumns.split(' ').filter(Boolean).length,
+  if (!height || style.display !== 'grid') return floor;
+  const computed = visibleCatalogBatch(style.gridTemplateColumns.split(' ').filter(Boolean).length,
     window.innerHeight - grid.getBoundingClientRect().top, height, parseFloat(style.rowGap) || 0, maximum);
+  return Math.max(floor, computed);
 }
 
 export function catalogSummary(params: string, signal: AbortSignal): Promise<MediaPage> {
   const query = new URLSearchParams(params);
   query.set('summary_only', '1');
   return apiGet<MediaPage>(`/api/items?${query}`, signal);
+}
+
+/** 复用同一筛选集合最近未失效的统计快照，支持 SPA 热切库零等待展示总数。 */
+export function latestCatalogSummary(params: string, revision: number): MediaPage | undefined {
+  const exact = JSON.stringify(['catalog-summary', params, revision]);
+  const cached = queryClient.getQueryCache().findAll({ queryKey: ['catalog-summary', params] })
+    .filter(query => JSON.stringify(query.queryKey) !== exact && !query.state.isInvalidated
+      && query.state.data !== undefined)
+    .sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt)[0];
+  return cached?.state.data as MediaPage | undefined;
 }
 
 /** 资料页作品区的下一页：壳给的第一页可能带 `has_more`，也可能只有总数。 */

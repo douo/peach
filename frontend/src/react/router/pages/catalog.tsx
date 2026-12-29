@@ -28,6 +28,7 @@ import { pageOpens, state, subscribeShell, writeShell, type CatalogFilters } fro
 
 import { junkPath, junkRoute } from '../../../junk-queue';
 import { sortFromAddress } from '../../../sort-preferences';
+import { currentLibraryId, librarySeed } from '../../../core/library-scope';
 import { lengthParam, orientParam } from '../../../core/stored-values';
 import {
   pageNavigationReady, rememberPageState, restoredPageState, restoringPage, settlePageNavigation,
@@ -65,6 +66,7 @@ interface Seen {
   covered: boolean;
   address: string;
   filters: string;
+  library: string;
   opened: boolean;
 }
 
@@ -75,15 +77,19 @@ function seen(opened: boolean): Seen {
   const filters = state ?? {};
   return {
     seq, epoch: openEpoch, opens: pageOpens, covered, address: `${shown.pathname}${shown.search}`,
-    filters: JSON.stringify(filters, Object.keys(filters).sort()), opened,
+    filters: JSON.stringify(filters, Object.keys(filters).sort()), library: currentLibraryId(), opened,
   };
 }
 
 /** 按地址重建的目录筛选，同壳启动时那一份的写法；回收站状态固定，来源按地址读取。 */
 function filtersAt(pathname: string, search: string, entering: boolean, shell: CatalogShell): CatalogFilters {
   const previous: CatalogFilters = { ...state };
-  const restored = restoredPageState<CatalogFilters>('catalog');
-  if (restored) return { ...restored };
+  const activeLib = currentLibraryId();
+  const restored = restoredPageState<CatalogFilters & { _library?: string }>('catalog');
+  if (restored && (restored._library ?? '') === activeLib) {
+    const { _library: _ignored, ...filters } = restored;
+    return filters;
+  }
   const params = new URLSearchParams(search);
   if (pathname === '/trash') {
     return { ...previous, ...catalogConditionAddress(new URLSearchParams()), loc: catalogLocationFromAddress(params, 'trash'),
@@ -102,7 +108,9 @@ function filtersAt(pathname: string, search: string, entering: boolean, shell: C
     orient: orientParam(params.get('orient')),
     state: nextState,
     ...sortFromAddress(params.get('sort'), params.get('dir'), defaultSort, defaultSortDirection),
-    seed: params.get('seed') || (entering ? newSeed() : previous.seed || newSeed()),
+    seed: params.get('seed') || (entering
+      ? librarySeed(currentLibraryId(), newSeed)
+      : previous.seed || librarySeed(currentLibraryId(), newSeed)),
     q: params.get('q') || '', jav: params.get('jav') || '',
     performer: params.get('performer') || '', series: params.get('series') || '',
     year: params.get('year') || '', translation_missing: params.get('translation_missing') || '',
@@ -114,7 +122,7 @@ function filtersAt(pathname: string, search: string, entering: boolean, shell: C
 /** 点击后先展示目标骨架并按页面定位；历史恢复等已加载分页落地后再定位。 */
 function openCatalog(load: () => void | Promise<void>): void {
   const seq = peachHistory.navigation.seq;
-  rememberPageState('catalog', { ...state });
+  rememberPageState('catalog', { ...state, _library: currentLibraryId() });
   const loading = load();
   const current = () => peachHistory.navigation.seq === seq;
   const results = () => document.querySelector('#grid');
@@ -138,14 +146,20 @@ function settle(mark: Seen, actions: ShellActions): void {
     if (now.epoch === was.epoch && was.opened) {
       if (now.seq === was.seq) return;
       // 详情撤下、下面还是同一屏：不重取，只放开导航时的锚定。
-      if (was.covered && now.address === was.address && now.filters === was.filters) { settlePageNavigation(); return }
+      if (was.covered && now.address === was.address && now.filters === was.filters && now.library === was.library) { settlePageNavigation(); return }
       openCatalog(() => shell.load());
       return;
     }
     if (now.epoch !== was.epoch) entering = peachHistory.navigation.action === 'POP' && last.from !== '/';
   }
   const { pathname, search } = peachHistory.navigation.location;
-  if (pathname === '/' && new URLSearchParams(search).get('state') === 'ads') {
+  const searchParams = new URLSearchParams(search);
+  if (pathname === '/' && (searchParams.get('view') === 'series' || searchParams.get('anime_wall') === '1')) {
+    const lib = searchParams.get('library') || currentLibraryId();
+    peachHistory.replace(lib ? `/shows?library=${encodeURIComponent(lib)}` : '/shows');
+    return;
+  }
+  if (pathname === '/' && searchParams.get('state') === 'ads') {
     const { kind, view } = junkRoute(search);
     junkRedirect = true;
     shellNavigate(junkPath(kind, view), { replace: true });

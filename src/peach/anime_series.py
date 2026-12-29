@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -21,6 +22,130 @@ from . import library_nfo
 from .platform import translate_ledger_path
 
 LOGGER = logging.getLogger(__name__)
+_SYNC_TOKEN_LOCK = threading.Lock()
+# 仅缓存 (db_change_token, persisted_state_fingerprint)，任意进程/线程写库均通过 PRAGMA data_version 立即失效。
+_SYNC_TOKEN_CACHE: dict[str, tuple[tuple | None, tuple]] = {}
+_INIT_SYNC_LOCK = threading.Lock()
+_ASCII_LOWER_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _ascii_lower(text: str) -> str:
+    """仅折叠 ASCII 大小写，与 SQLite `COLLATE NOCASE` 行为严格对齐。"""
+    return text.translate(_ASCII_LOWER_TABLE)
+
+
+def _has_anime_table(connection: sqlite3.Connection) -> bool:
+    try:
+        return connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='anime_episode_meta'"
+        ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _has_state_table(connection: sqlite3.Connection) -> bool:
+    try:
+        return connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='anime_series_state'"
+        ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _bump_db_sync_revision(connection: sqlite3.Connection) -> None:
+    """在账本内持久化同步代次，确保多进程或离线 CLI 重建后缓存立刻感知并失效。"""
+    if not _has_state_table(connection):
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS anime_series_state ("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+    row = connection.execute(
+        "SELECT value FROM anime_series_state WHERE key='sync_revision'"
+    ).fetchone()
+    try:
+        prev = int(row[0]) if row else 0
+    except (TypeError, ValueError):
+        prev = 0
+    next_rev = max(prev + 1, time.time_ns())
+    connection.execute(
+        "INSERT INTO anime_series_state(key, value) VALUES('sync_revision', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(next_rev),),
+    )
+
+
+def persisted_sync_token(contract) -> tuple:
+    """返回持久化的多季番剧同步指纹（含数据库 sync_revision 与 meta 统计），跨进程写库即刻失效。"""
+    from .web_state import db_change_token
+
+    db_path = getattr(contract, "db_path", None)
+    if db_path is None:
+        return ()
+    resolved = str(Path(db_path).resolve())
+    db_tok = db_change_token(Path(db_path), contract=contract)
+    with _SYNC_TOKEN_LOCK:
+        hit = _SYNC_TOKEN_CACHE.get(resolved)
+        if hit is not None and db_tok is not None and hit[0] == db_tok:
+            return hit[1]
+    token: tuple = ()
+    try:
+        with contract.read_connection() as connection:
+            if _has_anime_table(connection):
+                state_rev = ""
+                if _has_state_table(connection):
+                    srow = connection.execute(
+                        "SELECT value FROM anime_series_state WHERE key='sync_revision'"
+                    ).fetchone()
+                    state_rev = str(srow[0]) if srow else ""
+                mrow = connection.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(MAX(asset_id), 0) "
+                    "FROM anime_episode_meta"
+                ).fetchone()
+                token = (state_rev, int(mrow[0]), str(mrow[1]), int(mrow[2])) if mrow else (state_rev, 0, "", 0)
+    except sqlite3.Error:
+        token = ()
+    with _SYNC_TOKEN_LOCK:
+        if len(_SYNC_TOKEN_CACHE) > 32:
+            _SYNC_TOKEN_CACHE.clear()
+        _SYNC_TOKEN_CACHE[resolved] = (db_tok, token)
+    return token
+
+
+def schedule_initial_sync_if_empty(contract) -> threading.Thread | None:
+    """启动期非阻塞后台初始同步：仅写者调用，当 anime_episode_meta 为空且存在视频资产时重建一次。"""
+    try:
+        with contract.read_connection() as connection:
+            if not _has_anime_table(connection):
+                return None
+            if connection.execute("SELECT 1 FROM anime_episode_meta LIMIT 1").fetchone() is not None:
+                return None
+            if connection.execute(
+                "SELECT 1 FROM asset WHERE medium='video' AND disposal IS NULL LIMIT 1"
+            ).fetchone() is None:
+                return None
+    except sqlite3.Error:
+        return None
+
+    with _INIT_SYNC_LOCK:
+        existing = getattr(contract, "_anime_init_thread", None)
+        if existing is not None and existing.is_alive():
+            return existing
+
+        def _run() -> None:
+            try:
+                with contract.database.write_transaction(notify=False) as conn:
+                    if conn.execute("SELECT 1 FROM anime_episode_meta LIMIT 1").fetchone() is not None:
+                        return
+                    summary = sync_anime_episodes(conn)
+                if summary.get("episodes", 0) > 0:
+                    contract.cache_bust()
+            except Exception:
+                LOGGER.debug("Background initial anime_episode_meta sync failed", exc_info=True)
+
+        thread = threading.Thread(target=_run, name="PeachAnimeInitialSync", daemon=True)
+        contract._anime_init_thread = thread
+        thread.start()
+        return thread
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS anime_episode_meta (
@@ -40,6 +165,10 @@ CREATE TABLE IF NOT EXISTS anime_episode_meta (
 );
 CREATE INDEX IF NOT EXISTS idx_anime_episode_series
     ON anime_episode_meta(series_key, season_number, episode_number, sort_key);
+CREATE TABLE IF NOT EXISTS anime_series_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 _DEFAULT_EXCLUDED_PATH_PARTS = frozenset({"jav", "fc2", "clips", "western"})
@@ -140,7 +269,12 @@ class ParsedEpisode:
 
 
 def ensure_schema(connection: sqlite3.Connection) -> None:
-    connection.executescript(SCHEMA_SQL)
+    if _has_anime_table(connection) and _has_state_table(connection):
+        return
+    for stmt in SCHEMA_SQL.split(";"):
+        sql = stmt.strip()
+        if sql:
+            connection.execute(sql)
 
 
 def _clean_title(raw: str) -> str:
@@ -562,6 +696,88 @@ def sync_anime_episodes(connection: sqlite3.Connection, *, asset_ids: list[int] 
         ))
         matched_ids.add(asset_id)
 
+    # 增量同步（指定 asset_ids）时，先累加库中同 series_key 已有剧集数（O(1)）；
+    # 若某新剧集尚无已有元数据且当前批次仅 1 集，仅按其系列根目录前缀查一次索引（O(log N)）
+    # 捞出同系列兄弟集一起归组，避免单文件入库退化为全库 O(N²) 扫描。
+    if asset_ids and series_counts:
+        skeys = list(series_counts.keys())
+        s_marks = ",".join("?" * len(skeys))
+        a_marks = ",".join("?" * len(asset_ids))
+        for skey, cnt in connection.execute(
+            f"SELECT series_key, COUNT(*) FROM anime_episode_meta "
+            f"WHERE series_key IN ({s_marks}) AND asset_id NOT IN ({a_marks}) "
+            f"GROUP BY series_key",
+            [*skeys, *asset_ids],
+        ):
+            series_counts[str(skey)] = series_counts.get(str(skey), 0) + int(cnt)
+
+        singleton_keys = {k for k, v in series_counts.items() if v < 2}
+        if singleton_keys:
+            from .media_folders import path_predicate
+
+            path_by_id = {int(aid): str(pstr) for aid, pstr in rows}
+            seen_ids = set(matched_ids)
+            sibling_rows: list[tuple[int, str]] = []
+            probed_prefixes: set[str] = set()
+            for row in parsed_rows:
+                if row[1] not in singleton_keys or row[11] == "nfo":
+                    continue
+                pstr = path_by_id.get(int(row[0]), "")
+                parts = _path_parts(pstr)
+                if len(parts) < 3:
+                    continue
+                # 向上取到番剧根目录（季子目录再退一层，否则取父目录）
+                parent_idx = len(parts) - 2
+                if parent_idx >= 2 and (
+                    _season_from_dir(parts[parent_idx]) is not None
+                    or _is_special_dir(parts[parent_idx])
+                ):
+                    root_parts = parts[:parent_idx]
+                else:
+                    root_parts = parts[: parent_idx + 1]
+                sep = "\\" if ("\\" in pstr or (len(pstr) >= 2 and pstr[1] == ":")) else "/"
+                if sep == "/" and root_parts[0] == "/":
+                    prefix_root = "/" + "/".join(root_parts[1:])
+                else:
+                    prefix_root = sep.join(root_parts)
+                if not prefix_root or prefix_root in probed_prefixes:
+                    continue
+                probed_prefixes.add(prefix_root)
+                loc_row = connection.execute(
+                    "SELECT location FROM asset WHERE id=?", (int(row[0]),)
+                ).fetchone()
+                loc = str(loc_row[0]) if loc_row else "local"
+                clause, params = path_predicate(loc, prefix_root)
+                for sib_id, sib_path in connection.execute(
+                    f"SELECT a.id, a.path FROM asset a "
+                    f"WHERE a.medium='video' AND a.disposal IS NULL AND a.path IS NOT NULL "
+                    f"AND {clause} LIMIT 500",
+                    params,
+                ):
+                    if int(sib_id) not in seen_ids:
+                        seen_ids.add(int(sib_id))
+                        sibling_rows.append((int(sib_id), str(sib_path)))
+            for sib_id, sib_path in sibling_rows:
+                try:
+                    native = translate_ledger_path(sib_path)
+                    if not native.exists():
+                        native = None
+                except OSError:
+                    native = None
+                sib_parsed = parse_anime_episode(
+                    sib_path, native, tvshow_cache=tvshow_cache, season_cache=season_cache,
+                )
+                if sib_parsed is None or sib_parsed.series_key not in singleton_keys:
+                    continue
+                series_counts[sib_parsed.series_key] = series_counts.get(sib_parsed.series_key, 0) + 1
+                parsed_rows.append((
+                    sib_id, sib_parsed.series_key, sib_parsed.series_title, sib_parsed.original_title,
+                    sib_parsed.season_number, sib_parsed.season_title, sib_parsed.episode_number,
+                    sib_parsed.episode_label, sib_parsed.episode_title, sib_parsed.episode_kind,
+                    sib_parsed.sort_key, sib_parsed.source, now,
+                ))
+                matched_ids.add(sib_id)
+
     # 过滤掉仅有 1 条视频且非 NFO 明确声明的孤立目录，避免单部影片误判为番剧
     final_rows = [
         row for row in parsed_rows
@@ -602,6 +818,7 @@ def sync_anime_episodes(connection: sqlite3.Connection, *, asset_ids: list[int] 
             final_rows,
         )
         _sync_series_entities_for_search(connection, final_rows, now)
+    _bump_db_sync_revision(connection)
     connection.commit()
     series_total = len({row[1] for row in final_rows})
     return {"episodes": len(final_rows), "series": series_total}
@@ -716,14 +933,22 @@ def _progress_ratio(row: sqlite3.Row) -> float:
     return 0.0
 
 
-def episodes_for_asset(connection: sqlite3.Connection, asset_id: int) -> dict:
+def episodes_for_asset(
+    connection: sqlite3.Connection,
+    asset_id: int,
+    *,
+    allow_lazy_sync: bool = True,
+) -> dict:
     """返回指定资产所属番剧的完整季/集列表、观看进度、下一集与续播推荐。"""
-    ensure_schema(connection)
+    if allow_lazy_sync:
+        ensure_schema(connection)
+    elif not _has_anime_table(connection):
+        return {"is_series": False, "asset_id": asset_id}
     row = connection.execute(
         "SELECT series_key, series_title, original_title, season_number FROM anime_episode_meta WHERE asset_id=?",
         (asset_id,),
     ).fetchone()
-    if row is None:
+    if row is None and allow_lazy_sync:
         # 懒同步检查：仅当表为空且资产路径像番剧时触发一次同步
         count = connection.execute("SELECT COUNT(*) FROM anime_episode_meta").fetchone()[0]
         if count == 0:
@@ -748,7 +973,7 @@ def episodes_for_asset(connection: sqlite3.Connection, asset_id: int) -> dict:
                       a.play_count, a.play_seconds, a.leave_ratio, a.last_played,
                       a.feedback, a.snapshot_path
                FROM anime_episode_meta m
-               JOIN asset a ON a.id = m.asset_id
+               CROSS JOIN asset a ON a.id = m.asset_id
                WHERE m.series_key = ? AND a.disposal IS NULL
                ORDER BY m.sort_key, m.asset_id""",
             (series_key,),
@@ -840,21 +1065,94 @@ def episodes_for_asset(connection: sqlite3.Connection, asset_id: int) -> dict:
     }
 
 
-def list_anime_series(
+def _scan_poster_cell4_ids(poster_root: Path | None) -> frozenset[int]:
+    """一次目录枚举收集所有已落盘的 `*_4.jpg` 资产 ID，替代逐集 `Path.is_file()`。"""
+    if poster_root is None:
+        return frozenset()
+    ids: set[int] = set()
+    try:
+        with os.scandir(poster_root) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.endswith("_4.jpg"):
+                    stem = name[:-6]
+                    if stem.isdigit():
+                        ids.add(int(stem))
+    except OSError:
+        return frozenset()
+    return frozenset(ids)
+
+
+def _library_root_matchers(libraries: list[dict] | None) -> list[tuple[str, str, str, str]]:
+    """展开媒体库根目录为 `(location, normalized_prefix_ascii_lower, library_id, library_name)`，按前缀长度降序匹配。"""
+    if not libraries:
+        return []
+    matchers: list[tuple[str, str, str, str]] = []
+    for lib in libraries:
+        lib_id = str(lib.get("id") or "")
+        lib_name = str(lib.get("name") or "")
+        for root in lib.get("roots") or ():
+            loc = str(root.get("location") or "")
+            raw_root = str(root.get("root") or "")
+            if not loc or not raw_root:
+                continue
+            prefix = _ascii_lower(str(PureWindowsPath(raw_root)).rstrip("\\") + "\\")
+            matchers.append((loc, prefix, lib_id, lib_name))
+    matchers.sort(key=lambda item: len(item[1]), reverse=True)
+    return matchers
+
+
+def _match_library(
+    matchers: list[tuple[str, str, str, str]],
+    location: str | None,
+    path: str | None,
+) -> tuple[str, str]:
+    if not matchers or not location or not path:
+        return "", ""
+    norm = _ascii_lower(path.replace("/", "\\"))
+    for loc, prefix, lib_id, lib_name in matchers:
+        if location == loc and norm.startswith(prefix):
+            return lib_id, lib_name
+    return "", ""
+
+
+def _libraries_signature(libs: list[dict]) -> tuple:
+    return tuple(
+        (
+            str(lib.get("id") or ""),
+            str(lib.get("name") or ""),
+            tuple((str(r.get("location") or ""), str(r.get("root") or "")) for r in (lib.get("roots") or ())),
+        )
+        for lib in libs
+    )
+
+
+def _build_series_skeleton(
     connection: sqlite3.Connection,
     *,
     library: str = "",
+    poster_versions: dict[int, str] | None = None,
     poster_root: Path | None = None,
+    libraries: list[dict] | None = None,
 ) -> list[dict]:
-    """列出全部已分组的多季番剧摘要（含封面资产 ID、已看进度与续播入口），支持按媒体库筛选。"""
-    ensure_schema(connection)
+    """构建不含实时观看进度的多季番剧稳定骨架（结构、封面与有序正片 ID 列表），供长期缓存。"""
+    if not _has_anime_table(connection):
+        return []
     scope = "a.disposal IS NULL"
     params: list[object] = []
-    if library:
+    if library or libraries is None:
         from . import media_libraries, settings_file
-        clause, lib_params = media_libraries.predicate(settings_file.active(), library)
-        scope += f" AND ({clause})"
-        params.extend(lib_params)
+        config = settings_file.active()
+        if libraries is None:
+            libraries = media_libraries.libraries(config)
+        if library:
+            clause, lib_params = media_libraries.predicate(config, library)
+            scope += f" AND ({clause})"
+            params.extend(lib_params)
+
+    if poster_versions is None:
+        poster_versions = {aid: "" for aid in _scan_poster_cell4_ids(poster_root)}
+    matchers = _library_root_matchers(libraries)
 
     old_factory = connection.row_factory
     connection.row_factory = sqlite3.Row
@@ -862,10 +1160,9 @@ def list_anime_series(
         rows = connection.execute(
             f"""SELECT m.series_key, m.series_title, m.original_title,
                        m.asset_id, m.season_number, m.episode_label, m.sort_key,
-                       a.duration, a.play_count, a.play_seconds, a.leave_ratio, a.feedback,
-                       a.snapshot_path
+                       a.snapshot_path, a.location, a.path
                 FROM anime_episode_meta m
-                JOIN asset a ON a.id = m.asset_id
+                CROSS JOIN asset a ON a.id = m.asset_id
                 WHERE {scope}
                 ORDER BY m.series_title COLLATE NOCASE, m.sort_key, m.asset_id""",
             params,
@@ -878,28 +1175,30 @@ def list_anime_series(
         skey = str(row["series_key"])
         aid = int(row["asset_id"])
         snum = int(row["season_number"])
-        watched = _is_watched(row)
-        has_poster = (
-            (poster_root is not None and (poster_root / f"{aid}_4.jpg").is_file())
-            or bool(row["snapshot_path"])
-        )
+        has_poster = (aid in poster_versions) or bool(row["snapshot_path"])
         entry = grouped.get(skey)
         if entry is None:
+            lib_id, lib_name = _match_library(matchers, row["location"], row["path"])
             entry = {
                 "series_key": skey,
                 "series_title": str(row["series_title"]),
                 "original_title": str(row["original_title"] or ""),
+                "library_id": lib_id,
+                "library_name": lib_name,
                 "total_episodes": 0,
                 "main_episodes": 0,
-                "watched_count": 0,
                 "_seasons": set(),
                 "_season_counts": {},
+                "_main_eps": [],
                 "first_asset_id": aid,
                 "poster_asset_id": aid if has_poster else None,
-                "next_up_asset_id": None,
-                "next_up_label": "",
             }
             grouped[skey] = entry
+        elif not entry["library_id"] and matchers:
+            lib_id, lib_name = _match_library(matchers, row["location"], row["path"])
+            if lib_id:
+                entry["library_id"] = lib_id
+                entry["library_name"] = lib_name
         entry["total_episodes"] += 1
         if snum > 0:
             entry["main_episodes"] += 1
@@ -908,11 +1207,7 @@ def list_anime_series(
             entry["_season_counts"][snum] = ep_idx
             raw_label = str(row["episode_label"] or "").strip()
             disp_label = f"E{ep_idx:02d}" if (not raw_label or raw_label == "EP") else raw_label
-            if watched:
-                entry["watched_count"] += 1
-            elif entry["next_up_asset_id"] is None:
-                entry["next_up_asset_id"] = aid
-                entry["next_up_label"] = f"S{snum:02d}{disp_label}"
+            entry["_main_eps"].append((aid, f"S{snum:02d}{disp_label}"))
         if entry["poster_asset_id"] is None and has_poster:
             entry["poster_asset_id"] = aid
 
@@ -925,8 +1220,153 @@ def list_anime_series(
         entry["season_count"] = len(seasons)
         if entry["poster_asset_id"] is None:
             entry["poster_asset_id"] = entry["first_asset_id"]
-        if entry["next_up_asset_id"] is None:
-            entry["next_up_asset_id"] = entry["first_asset_id"]
+        entry["poster_version"] = poster_versions.get(int(entry["poster_asset_id"]), "")
+        entry["_main_eps"] = tuple(entry["_main_eps"])
         result.append(entry)
     result.sort(key=lambda item: (-item["season_count"], -item["main_episodes"], item["series_title"].casefold()))
     return result
+
+
+def _overlay_watch_progress(connection: sqlite3.Connection, skeleton: list[dict]) -> list[dict]:
+    """实时按主键批量查询剧集观看进度（解决 migration 0054 播放心跳不推 asset revision 导致的进度过期）。"""
+    if not skeleton:
+        return []
+    all_ids: list[int] = []
+    seen: set[int] = set()
+    for entry in skeleton:
+        for aid, _label in entry.get("_main_eps", ()):
+            if aid not in seen:
+                seen.add(aid)
+                all_ids.append(aid)
+
+    watched_ids: set[int] = set()
+    old_factory = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        for offset in range(0, len(all_ids), 900):
+            batch = all_ids[offset:offset + 900]
+            marks = ",".join("?" * len(batch))
+            for row in connection.execute(
+                f"SELECT id, duration, play_count, play_seconds, leave_ratio, feedback "
+                f"FROM asset WHERE id IN ({marks})",
+                batch,
+            ):
+                if _is_watched(row):
+                    watched_ids.add(int(row["id"]))
+    finally:
+        connection.row_factory = old_factory
+
+    output: list[dict] = []
+    for entry in skeleton:
+        watched_count = 0
+        next_up_asset_id = None
+        next_up_label = ""
+        for aid, label in entry.get("_main_eps", ()):
+            if aid in watched_ids:
+                watched_count += 1
+            elif next_up_asset_id is None:
+                next_up_asset_id = aid
+                next_up_label = label
+        item = {k: v for k, v in entry.items() if k != "_main_eps"}
+        item["watched_count"] = watched_count
+        item["next_up_asset_id"] = next_up_asset_id if next_up_asset_id is not None else item["first_asset_id"]
+        item["next_up_label"] = next_up_label
+        output.append(item)
+    return output
+
+
+def list_anime_series(
+    connection: sqlite3.Connection,
+    *,
+    library: str = "",
+    poster_root: Path | None = None,
+    poster_ids: frozenset[int] | set[int] | None = None,
+    poster_versions: dict[int, str] | None = None,
+    libraries: list[dict] | None = None,
+) -> list[dict]:
+    """列出全部已分组的多季番剧摘要（含封面资产 ID、所属媒体库、已看进度与续播入口），只读查询。"""
+    if poster_versions is None and poster_ids is not None:
+        poster_versions = {int(aid): "" for aid in poster_ids}
+    skeleton = _build_series_skeleton(
+        connection,
+        library=library,
+        poster_versions=poster_versions,
+        poster_root=poster_root,
+        libraries=libraries,
+    )
+    return _overlay_watch_progress(connection, skeleton)
+
+
+def cached_list_anime_series(contract, config, *, library: str = "") -> list[dict]:
+    """结构骨架走账本/持久化同步代次缓存，观看进度与续看入口实时主键叠加（全程只读连接）。"""
+    from . import media_libraries
+    from .web_state import path_version
+
+    libs = media_libraries.libraries(config)
+    sig = _libraries_signature(libs)
+    poster_ver = path_version(contract.poster_root)
+    sync_tok = persisted_sync_token(contract)
+
+    def compute() -> list[dict]:
+        poster_vers = contract.poster_cell4_versions()
+        with contract.read_connection() as connection:
+            return _build_series_skeleton(
+                connection,
+                library=library,
+                poster_versions=poster_vers,
+                libraries=libs,
+            )
+
+    key = repr(("anime-series-skeleton", library))
+    skeleton = contract.cached_until_changed(
+        key, compute, sync_tok, poster_ver, sig, tables=("asset",), allow_stale=False,
+    )
+    if not skeleton:
+        return []
+    with contract.read_connection() as connection:
+        return _overlay_watch_progress(connection, skeleton)
+
+
+def series_counts_by_library(contract, config, libs: list[dict] | None = None) -> dict[str, int]:
+    """按媒体库统计有效多季/多集剧集数（至少 2 集），接入持久化同步代次与账本版本缓存。"""
+    from . import media_libraries
+
+    if libs is None:
+        libs = media_libraries.libraries(config)
+    if not libs or not getattr(contract, "db_path", None) or not Path(contract.db_path).is_file():
+        return {}
+    sig = _libraries_signature(libs)
+    sync_tok = persisted_sync_token(contract)
+
+    def compute() -> dict[str, int]:
+        matchers = _library_root_matchers(libs)
+        if not matchers:
+            return {}
+        try:
+            with contract.read_connection() as connection:
+                if not _has_anime_table(connection):
+                    return {}
+                rows = connection.execute(
+                    """SELECT m.series_key, a.location, a.path
+                       FROM anime_episode_meta m
+                       CROSS JOIN asset a ON a.id = m.asset_id
+                       WHERE a.disposal IS NULL"""
+                ).fetchall()
+        except sqlite3.Error:
+            return {}
+        per_lib_series: dict[str, dict[str, int]] = {}
+        for row in rows:
+            lib_id, _ = _match_library(matchers, row[1], row[2])
+            if not lib_id:
+                continue
+            bucket = per_lib_series.setdefault(lib_id, {})
+            skey = str(row[0])
+            bucket[skey] = bucket.get(skey, 0) + 1
+        return {
+            lib_id: sum(1 for cnt in bucket.values() if cnt >= 2)
+            for lib_id, bucket in per_lib_series.items()
+        }
+
+    return contract.cached_until_changed(
+        "anime-series-counts-by-library", compute, sync_tok, sig, tables=("asset",), allow_stale=False,
+    )

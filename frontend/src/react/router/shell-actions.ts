@@ -163,7 +163,7 @@ export interface EntityPageShell {
 }
 
 /** 页面组里一页的种类，壳按它决定铺哪一侧（`surfaceChanged`）。 */
-export type SurfaceKind = 'management' | 'index' | 'entity' | 'catalog' | 'follow' | 'playlists';
+export type SurfaceKind = 'management' | 'index' | 'entity' | 'catalog' | 'follow' | 'playlists' | 'shows';
 
 /** 管理区那几页每次打开时交给页面的值，由页面元素从地址、偏好与壳的状态算（`pages/managed.tsx`），按页面分。
  *  管理区那几页画进 `#stats`。 */
@@ -202,6 +202,7 @@ export type ManagedPath = keyof ManagedOpenProps;
  *  碰的 DOM 与写的地址都还在壳里。 */
 export interface BrowseOpenProps {
   '/playlists': { revision: number };
+  '/shows': { library: string };
   '/follow': FollowFeedProps;
 }
 

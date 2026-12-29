@@ -106,6 +106,7 @@ def hls_max_concurrent() -> int:
 
 _PERF_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_asset_video_active ON asset(medium, disposal, location, id)",
+    "CREATE INDEX IF NOT EXISTS idx_asset_video_normpath ON asset(medium, location, replace(path, '/', char(92)) COLLATE NOCASE, disposal)",
     "CREATE INDEX IF NOT EXISTS idx_asset_entity_entity_asset ON asset_entity(entity_id, asset_id)",
     "CREATE INDEX IF NOT EXISTS idx_asset_entity_asset_entity ON asset_entity(asset_id, entity_id)",
     "CREATE INDEX IF NOT EXISTS idx_asset_tag_asset_tag ON asset_tag(asset_id, tag)",

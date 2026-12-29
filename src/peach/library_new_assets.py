@@ -5,6 +5,8 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import threading
+import time
 
 from filelock import FileLock
 from .fsutil import atomic_write_text
@@ -12,6 +14,16 @@ from .migrations import readonly_uri
 from .update_tasks import state_for
 
 LOGGER = logging.getLogger(__name__)
+_PENDING_LOCK = threading.Lock()
+_PENDING_GEN = 0
+_COUNT_CACHE: dict[str, tuple[float, tuple, int]] = {}
+_COUNT_CACHE_TTL = 5.0
+
+
+def _bump_pending_gen() -> None:
+    global _PENDING_GEN
+    with _PENDING_LOCK:
+        _PENDING_GEN += 1
 
 
 def _path(db):
@@ -87,6 +99,55 @@ def pending(db):
     return sorted(queued | set(_active_videos(db, sorted(legacy - queued))))
 
 
+def pending_count(db, *, contract=None) -> int:
+    """只读返回待处理新影片条数，按 SQLite data_version 与状态文件 mtime 缓存 5 秒，避免每次轮询全扫 scan_pending_asset。"""
+    db_path = Path(db)
+    if not db_path.is_file():
+        return 0
+    from .web_state import db_change_token, file_stamp
+
+    path = _path(db_path)
+    legacy_path = path.with_name('library-processing.json')
+    cache_gen = getattr(contract, 'cache_generation', 0) if contract is not None else 0
+    with _PENDING_LOCK:
+        pending_gen = _PENDING_GEN
+    version = (
+        db_change_token(db_path, contract=contract),
+        file_stamp(path),
+        file_stamp(legacy_path),
+        pending_gen,
+        cache_gen,
+    )
+    key = str(db_path.resolve())
+    now = time.monotonic()
+    with _PENDING_LOCK:
+        hit = _COUNT_CACHE.get(key)
+        if hit is not None and hit[1] == version and now - hit[0] < _COUNT_CACHE_TTL:
+            return hit[2]
+
+    legacy = set()
+    if path.parent.is_dir():
+        with _lock(path):
+            legacy = _read(db_path)
+    if legacy:
+        # 仅当仍有旧版 JSON 待处理集合时走去重并集路径。
+        count = len(pending(db_path))
+    else:
+        count = 0
+        with closing(sqlite3.connect(readonly_uri(db_path.resolve()), uri=True)) as connection:
+            if connection.execute("SELECT 1 FROM sqlite_schema WHERE name='scan_pending_asset'").fetchone():
+                row = connection.execute(
+                    "SELECT COUNT(*) FROM scan_pending_asset p JOIN asset a ON a.id=p.asset_id "
+                    "WHERE a.medium='video' AND a.disposal IS NULL"
+                ).fetchone()
+                count = int(row[0]) if row else 0
+    with _PENDING_LOCK:
+        if len(_COUNT_CACHE) > 32:
+            _COUNT_CACHE.clear()
+        _COUNT_CACHE[key] = (now, version, count)
+    return count
+
+
 def _active_videos(db, wanted):
     result = []
     if wanted:
@@ -107,6 +168,7 @@ def enqueue(connection, ids):
         "SELECT id FROM asset WHERE id=? AND medium='video' AND disposal IS NULL",
         ((asset_id,) for asset_id in ids),
     )
+    _bump_pending_gen()
 
 
 def remember(db, ids=(), *, completed=()):
@@ -124,3 +186,4 @@ def remember(db, ids=(), *, completed=()):
             enqueue(connection, ids - completed)
             connection.executemany("DELETE FROM scan_pending_asset WHERE asset_id=?",
                                    ((asset_id,) for asset_id in completed))
+    _bump_pending_gen()

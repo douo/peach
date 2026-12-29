@@ -69,7 +69,7 @@ navigationState.managedPagePath = path=>{
 navigationState.openRoutePath = path=>{
   if(path==='/immerse'){void openTok(immerseStartId());return}
   if(path==='/follow'){enterFollow();return}
-  if(path==='/playlists'||navigationState.catalogPage(path)){openRoutedPage(path);return}
+  if(path==='/playlists'||path==='/shows'||navigationState.catalogPage(path)){openRoutedPage(path);return}
   if(!navigationState.managedPagePath(path)){
     setSelectMode(false,true);
     openRoutedPage(indexPath({kind:path.slice(1),q:'',scope:'local',view:'alphabet',category:'all'}));
