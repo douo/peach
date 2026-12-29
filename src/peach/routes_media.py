@@ -18,6 +18,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import closing
 from functools import partial
 from dataclasses import replace
 from pathlib import Path
@@ -35,7 +36,8 @@ from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.requests import ClientDisconnect
 
 from . import (
-    avatar_face, avatar_online, avatar_picker, avatar_provider, cover_artwork, error_reporting,
+    anime_series, avatar_face, avatar_online, avatar_picker, avatar_provider, cover_artwork,
+    embedded_subtitles, error_reporting,
     follow_assets, follow_providers, images, interface_text,
     jav_poster_crop, link_marks, link_status, peach_proxy, public_http, scraping_access, site_icons,
     social_links, subtitles,
@@ -67,7 +69,10 @@ from .streaming import (
 from .remote_media_cache import MEDIA_SECURITY_HEADERS
 from .transcodes import TranscodeCancelled, TranscodeNeedsSession, TranscodeUnavailable, parse_decode
 from .user_messages import UserFacingError, UserValueError, error_detail, error_fields, message_fields
-from .web_subtitle_tracks import _subtitle_bytes, _subtitle_rows, subtitle_tracks
+from .web_subtitle_tracks import (
+    _ffprobe_and_ffmpeg, _subtitle_bytes, _subtitle_rows,
+    embedded_cache_root, embedded_info_for, subtitle_tracks,
+)
 
 router = APIRouter()
 
@@ -708,12 +713,124 @@ async def stream_cancel(request: Request, session: str, args: dict[str, str] = D
 
 @router.get("/api/assets/{id}/subtitles")
 def asset_subtitles(request: Request, id: int, args: dict[str, str] = Depends(require_auth)):
-    """这个资产有哪些字幕轨，以及每一条能不能播。
-
-    返回的 src 通过 track 参数绑定文件身份，序号用于无参数的按序读取。
-    不能播的也列出来并说明原因：界面上「有三条字幕、只挂上两条」要能解释得清。
-    """
+    """这个资产有哪些字幕轨（含外挂与 MKV 内封 ASS/SRT 及字体清单），以及每一条能不能播。"""
     return {"id": id, "subtitles": subtitle_tracks(request.app.state, id)}
+
+
+@router.api_route("/api/assets/{id}/subtitles/raw", methods=["GET", "HEAD"])
+def asset_subtitle_raw(request: Request, id: int, track: str = "",
+                       args: dict[str, str] = Depends(require_auth)):
+    """返回指定字幕轨的原始 UTF-8 文本（ASS/SSA 无损保留样式供前端 JASSUB 渲染）。"""
+    state = request.app.state
+    if track.startswith("embedded:"):
+        try:
+            stream_index = int(track.split(":", 1)[1])
+        except ValueError:
+            return JSONResponse({"error": "invalid embedded track"}, status_code=400)
+        asset = state.media_engine.asset(id)
+        resolved, st, info = embedded_info_for(state, asset)
+        if resolved is None:
+            return JSONResponse({"error": "subtitle unavailable"}, status_code=404)
+        _ffprobe, ffmpeg = _ffprobe_and_ffmpeg(state)
+        data, fmt = embedded_subtitles.read_embedded_subtitle(
+            ffmpeg, embedded_cache_root(state), resolved, st, info, stream_index,
+        )
+        if data is None:
+            return JSONResponse({"error": "no such embedded subtitle"}, status_code=404)
+    else:
+        asset, rows = _subtitle_rows(state, id)
+        key = track.removeprefix("sidecar:")
+        row = next((r for r in rows if subtitles.file_key(r["name"]) == key
+                    or (isinstance(r["id"], int) and str(r["id"]) == key)), None)
+        if row is None:
+            return JSONResponse({"error": "no such subtitle"}, status_code=404)
+        data, _note = _subtitle_bytes(state, asset, row)
+        if data is None:
+            return JSONResponse({"error": "subtitle unavailable"}, status_code=404)
+        fmt = row["format"]
+    try:
+        text = subtitles.decode(data)
+    except subtitles.SubtitleUndecodable as error:
+        return JSONResponse(error_fields(error), status_code=415)
+    media_type = "text/x-ssa; charset=utf-8" if fmt in {"ass", "ssa"} else "text/plain; charset=utf-8"
+    response = PlainTextResponse(text, media_type=media_type)
+    response.headers["Cache-Control"] = "private, no-cache"
+    return response
+
+
+@router.api_route("/api/assets/{id}/subtitles/embedded/{stream_index}", methods=["GET", "HEAD"])
+def asset_embedded_subtitle_vtt(request: Request, id: int, stream_index: int,
+                                args: dict[str, str] = Depends(require_auth)):
+    """将内封字幕流转换为 WebVTT，供普通 SRT/VTT 播放及 TextTrack 时间轴同步使用。"""
+    state = request.app.state
+    asset = state.media_engine.asset(id)
+    resolved, st, info = embedded_info_for(state, asset)
+    if resolved is None:
+        return JSONResponse({"error": "subtitle unavailable"}, status_code=404)
+    _ffprobe, ffmpeg = _ffprobe_and_ffmpeg(state)
+    data, fmt = embedded_subtitles.read_embedded_subtitle(
+        ffmpeg, embedded_cache_root(state), resolved, st, info, stream_index,
+    )
+    if data is None:
+        return JSONResponse({"error": "no such embedded subtitle"}, status_code=404)
+    try:
+        text = subtitles.to_webvtt(data, fmt)
+    except subtitles.SubtitleUndecodable as error:
+        return JSONResponse(error_fields(error), status_code=415)
+    response = PlainTextResponse(text, media_type="text/vtt; charset=utf-8")
+    response.headers["Cache-Control"] = "private, no-cache"
+    return response
+
+
+@router.api_route("/api/assets/{id}/fonts/{filename}", methods=["GET", "HEAD"])
+def asset_embedded_font(request: Request, id: int, filename: str,
+                        args: dict[str, str] = Depends(require_auth)):
+    """返回从容器抽取的嵌入字体附件，供 JASSUB 无损渲染特效字幕。"""
+    state = request.app.state
+    asset = state.media_engine.asset(id)
+    resolved, st, info = embedded_info_for(state, asset)
+    if resolved is None:
+        return JSONResponse({"error": "font unavailable"}, status_code=404)
+    _ffprobe, ffmpeg = _ffprobe_and_ffmpeg(state)
+    font_path, media_type = embedded_subtitles.embedded_font_file(
+        ffmpeg, embedded_cache_root(state), resolved, st, info, filename,
+    )
+    if font_path is None:
+        return JSONResponse({"error": "no such font"}, status_code=404)
+    response = FileResponse(font_path, media_type=media_type)
+    response.headers["Cache-Control"] = f"private, max-age={MEDIA_CACHE_SECONDS}, immutable"
+    return response
+
+
+@router.get("/api/assets/{id}/anime-episodes")
+def asset_anime_episodes(request: Request, id: int, args: dict[str, str] = Depends(require_auth)):
+    """返回该资产所属多季番剧的季/集分组、观看进度与连播信息；非番剧返回 is_series=false。"""
+    state = request.app.state
+    state.media_engine.asset(id)
+    with closing(state.database.connect(write=True)) as connection:
+        payload = anime_series.episodes_for_asset(connection, id)
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/anime/series")
+def anime_series_list(request: Request, library: str = "", args: dict[str, str] = Depends(require_auth)):
+    """列出所有已分组的多季番剧（支持按 library 过滤，附带封面资产 ID 与续播进度）。"""
+    state = request.app.state
+    with closing(state.database.connect(write=True)) as connection:
+        series = anime_series.list_anime_series(
+            connection,
+            library=library,
+            poster_root=state.web_contract.poster_root,
+        )
+    return JSONResponse({"series": series}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/anime/sync")
+def anime_series_sync(request: Request, args: dict[str, str] = Depends(require_auth)):
+    """触发重建多季番剧季/集扩展表（只读扫描媒体路径，不改源文件）。"""
+    with closing(request.app.state.database.connect(write=True)) as connection:
+        summary = anime_series.sync_anime_episodes(connection)
+    return JSONResponse({"ok": True, **summary}, headers={"Cache-Control": "no-store"})
 
 
 @router.api_route("/api/assets/{id}/subtitles/{index}", methods=["GET", "HEAD"])

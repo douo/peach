@@ -829,22 +829,26 @@ INDEX_TABLES = ("asset", "asset_entity", "asset_tag", "asset_tag_preference", "e
                 "feed_source", "follow_source", "profile")
 
 
-def q_index(contract: WebContract, kind, q="", limit=600, offset=0, category="", sort=""):
-    """全部艺人 / 创作者 / 厂牌 / 事务所 / 标签的索引页数据。
+def q_index(contract: WebContract, kind, q="", limit=600, offset=0, category="", sort="", *, library: str = ""):
+    """全部艺人 / 创作者 / 厂牌 / 事务所 / 标签的索引页数据（支持按当前媒体库隔离过滤）。
 
     账本那一段十来条 SQL，名册页合计三四百毫秒；没有搜索词时按 `INDEX_TABLES` 的版本缓存，
     作品数按 `video_work_key` 计，所以分组快照的输入也一起核对。
     搜索词的键空间不封闭，带搜索词照旧现算。读目录索引的头像与标识标志在缓存之外现做。
     """
     sort = sort if sort in _INDEX_SORTS else ""
+    lib_pred: tuple[str, list] | None = None
+    if library:
+        from . import media_libraries, settings_file
+        lib_pred = media_libraries.predicate(settings_file.active(), library)
 
     def read():
-        return _index_rows(contract, kind, q, limit, offset, category, sort)
+        return _index_rows(contract, kind, q, limit, offset, category, sort, lib_pred=lib_pred)
     if q or kind not in {"agencies", "tags", *INDEX_ENTITY_KINDS}:
         rows, has_more, category_counts, hidden = read()
     else:
         rows, has_more, category_counts, hidden = contract.cached_until_changed(
-            repr(("index", kind, limit, offset, category, sort)), read, *group_inputs(contract),
+            repr(("index", kind, limit, offset, category, sort, library, lib_pred)), read, *group_inputs(contract),
             tables=INDEX_TABLES)
     # 下面还要往每行补目录索引的标志，不能写进缓存里那一份。
     rows = [dict(row) for row in rows]
@@ -870,10 +874,12 @@ def _index_order(sort, default, count="n"):
     return default
 
 
-def _index_rows(contract: WebContract, kind, q, limit, offset, category, sort=""):
+def _index_rows(contract: WebContract, kind, q, limit, offset, category, sort="", *, lib_pred=None):
     category_counts = None
     # 从名册隐藏的只在「已隐藏」那一档列出，其余各档、分类计数都不算它。
     hidden_clause = roster_hidden('e') + ('=1' if category == 'hidden' else '=0')
+    counted_video = f"({COUNTED_VIDEO} AND ({lib_pred[0]}))" if lib_pred else COUNTED_VIDEO
+    lib_params = list(lib_pred[1]) if lib_pred else []
     with contract.read_connection() as c:
         if kind == "agencies":
             # 事务所自己不挂作品，所以它排的是人：一家有多少艺人是它的规模，作品数是
@@ -882,14 +888,14 @@ def _index_rows(contract: WebContract, kind, q, limit, offset, category, sort=""
             sql = ("SELECT e.id entity_id,e.canonical_name k,"
                    "(SELECT count(*) FROM entity_membership m WHERE m.agency_id=e.id) members,"
                    "(SELECT count(DISTINCT " + video_work_key(contract, c) + ") FROM asset_entity ae "
-                   " JOIN asset a ON a.id=ae.asset_id WHERE " + COUNTED_VIDEO + " AND "
+                   " JOIN asset a ON a.id=ae.asset_id WHERE " + counted_video + " AND "
                    + scope_predicate("agency", "ae.entity_id", "e.id") + ") n,"
                    "(SELECT l.id FROM entity_link l WHERE l.entity_id=e.id"
                    " AND l.link_kind='official' AND l.hostname NOT IN ("
                    + ",".join(f"'{host}'" for host in ARCHIVE_HOSTS) + ")"
                    " ORDER BY l.id LIMIT 1) mark "
                    "FROM entity e WHERE e.kind='agency' AND " + hidden_clause + " ")
-            par: list = []
+            par: list = list(lib_params)
             if q: sql += "AND e.canonical_name LIKE ? "; par.append(f"%{q}%")
             order = _index_order(sort, "members DESC,n DESC,e.canonical_name", "members")
             sql += f"ORDER BY {order} LIMIT ? OFFSET ?"
@@ -898,28 +904,24 @@ def _index_rows(contract: WebContract, kind, q, limit, offset, category, sort=""
             has_more = len(rows) > limit
             rows = rows[:limit]
         elif kind == "studios":
-            # 片商按合计排，旗下 label 的片都归它（ADR-0051 修订）；有上级的 label 不单列，
-            # 从片商页的名册进去。搜索时照常列出所有叫这个名字的，找 label 不必先猜它归谁。
-            # 从 entity 出发：自己一部片都没挂、片全在旗下的片商（妄想族）也要出现。
-            # 两个子查询都用 `CROSS JOIN` 钉住连接顺序，原因见 `scope_predicate`：交给规划器
-            # 的话，代表作那句每家片商都把全部有截图的视频回查一遍，一百多家叠起来要两秒多。
             scope = scope_predicate("studio", "ae.entity_id", "e.id")
             sql = ("SELECT * FROM (SELECT e.id entity_id,e.canonical_name k,"
                    "json_extract(e.metadata_json,'$.user_created') IS 1 user_created,"
                    "(SELECT count(DISTINCT " + video_work_key(contract, c) + ") FROM asset_entity ae"
-                   " CROSS JOIN asset a ON a.id=ae.asset_id WHERE " + COUNTED_VIDEO + " AND " + scope + ") n,"
+                   " CROSS JOIN asset a ON a.id=ae.asset_id WHERE " + counted_video + " AND " + scope + ") n,"
                    "(SELECT a2.id FROM asset_entity ae CROSS JOIN asset a2 ON a2.id=ae.asset_id "
                    " WHERE " + scope + " AND a2.medium='video' AND a2.snapshot_path IS NOT NULL "
                    " ORDER BY COALESCE(a2.play_count,0) DESC,COALESCE(a2.play_seconds,0) DESC,"
                    " COALESCE(a2.width,0)*COALESCE(a2.height,0) DESC,a2.size DESC LIMIT 1) rep "
                    "FROM entity e WHERE e.kind='studio' AND " + hidden_clause + " ")
-            par = []
+            par = list(lib_params)
             if q:
                 sql += "AND e.canonical_name LIKE ? "; par.append(f"%{q}%")
             else:
                 sql += "AND NOT EXISTS (SELECT 1 FROM label_maker lm WHERE lm.label_id=e.id) "
             order = _index_order(sort, "n DESC,k")
-            sql += f") WHERE n>0 OR user_created ORDER BY {order} LIMIT ? OFFSET ?"
+            user_keep = "" if lib_pred else " OR user_created"
+            sql += f") WHERE n>0{user_keep} ORDER BY {order} LIMIT ? OFFSET ?"
             par.extend((limit + 1, offset))
             rows = [dict(r) for r in c.execute(sql, par)]
             has_more = len(rows) > limit
@@ -935,16 +937,17 @@ def _index_rows(contract: WebContract, kind, q, limit, offset, category, sort=""
                    " ORDER BY COALESCE(a2.play_count,0) DESC,COALESCE(a2.play_seconds,0) DESC,"
                    " COALESCE(a2.width,0)*COALESCE(a2.height,0) DESC,a2.size DESC LIMIT 1) rep "
                    "FROM entity e LEFT JOIN asset_entity ae ON e.id=ae.entity_id "
-                   "LEFT JOIN asset a ON a.id=ae.asset_id AND " + COUNTED_VIDEO + " "
+                   "LEFT JOIN asset a ON a.id=ae.asset_id AND " + counted_video + " "
                    "WHERE " + entity_classification.index_scope(c,entity_kind)
                    + " AND " + hidden_clause + ' ')
-            par = []
+            par = list(lib_params)
             if q: sql += "AND e.canonical_name LIKE ? "; par.append(f"%{q}%")
             clause, values = entity_classification.filter_sql('' if category == 'hidden' else category,connection=c)
             sql += clause
             par.extend(values)
             order = _index_order(sort, "n DESC,e.id ASC")
-            sql += f"GROUP BY e.id,e.canonical_name HAVING n>0 OR user_created ORDER BY {order} LIMIT ? OFFSET ?"
+            user_keep = "" if lib_pred else " OR user_created"
+            sql += f"GROUP BY e.id,e.canonical_name HAVING n>0{user_keep} ORDER BY {order} LIMIT ? OFFSET ?"
             par.extend((limit + 1, offset))
             rows = [dict(r) for r in c.execute(sql, par)]
             has_more = len(rows) > limit
@@ -953,22 +956,27 @@ def _index_rows(contract: WebContract, kind, q, limit, offset, category, sort=""
             for row in rows:
                 row.update(summaries[row['entity_id']])
             _attach_index_following(c, rows)
-            category_counts = entity_classification.counts(c,entity_kind,q,COUNTED_VIDEO,
-                                                           roster_hidden('e') + '=0')
+            category_counts = (
+                {} if lib_pred
+                else entity_classification.counts(c, entity_kind, q, COUNTED_VIDEO, roster_hidden('e') + '=0')
+            )
         else:
             sql = ("SELECT e.id entity_id,e.canonical_name k,count(DISTINCT CASE WHEN a.id IS NOT NULL THEN "
                    + video_work_key(contract, c) + " END) n "
                    "FROM entity e LEFT JOIN asset_entity ae ON e.id=ae.entity_id "
                    "AND " + tag_not_hidden("ae.asset_id", "e.normalized_name") + " "
-                   "LEFT JOIN asset a ON a.id=ae.asset_id AND " + COUNTED_VIDEO + " WHERE e.kind='tag' "
+                   "LEFT JOIN asset a ON a.id=ae.asset_id AND " + counted_video + " WHERE e.kind='tag' "
                    f"AND e.canonical_name NOT IN ({','.join('?' for _ in LENGTH_TAGS)}) "
                    "AND " + tag_is_not_a_performer_name("e.normalized_name") + " ")
-            par = sorted(LENGTH_TAGS)
+            par = [*lib_params, *sorted(LENGTH_TAGS)]
             if q: sql += "AND e.canonical_name LIKE ? "; par.append(f"%{q}%")
             order = _index_order(sort, "n DESC")
-            sql += ("GROUP BY e.id,e.canonical_name HAVING n>0 OR "
-                    "(json_extract(e.metadata_json,'$.user_created') IS 1 AND "
-                    f"COALESCE(json_extract(e.metadata_json,'$.user_tag_hidden'),0)=0) ORDER BY {order}")
+            user_keep = (
+                "" if lib_pred else
+                " OR (json_extract(e.metadata_json,'$.user_created') IS 1 AND "
+                "COALESCE(json_extract(e.metadata_json,'$.user_tag_hidden'),0)=0)"
+            )
+            sql += f"GROUP BY e.id,e.canonical_name HAVING n>0{user_keep} ORDER BY {order}"
             all_rows = [dict(r, cat=tag_cat(r["k"])) for r in c.execute(sql, par)]
             category_counts: dict[str, int] = {}
             for row in all_rows:

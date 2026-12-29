@@ -118,6 +118,24 @@ body[class~=drawer-open]{--railW:296px}
 [data-sidebar-drawer] #brandHome [class~=mark]{width:28px;height:28px}
 [data-sidebar-drawer] #brandHome h1{font-size:20px;letter-spacing:.02em}
 [data-sidebar-drawer] #brandHome [class~=sub]{display:none}
+/* 离线单机模式：侧栏顶部平铺 6 大独立媒体库 + 番组合集快捷切换 */
+[data-sidebar-libraries]{display:flex;flex-direction:column;gap:2px;margin:12px 0 14px;padding-bottom:12px;border-bottom:1px solid var(--line-soft)}
+[data-sidebar-libraries-label]{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--muted);padding:0 12px 4px}
+[data-sidebar-lib-item]{display:flex;align-items:center;gap:9px;width:100%;height:34px;padding:0 12px;border:0;border-radius:9px;background:transparent;color:var(--muted);font-size:13.5px;line-height:1.2;text-align:left;cursor:pointer;transition:background 120ms ease,color 120ms ease}
+[data-sidebar-lib-item]:hover{background:var(--hover);color:var(--ink)}
+[data-sidebar-lib-item][aria-current="page"]{background:var(--board-blue);color:#fff;font-weight:500;box-shadow:inset 0 1px 1px #ffffff40,0 1px 2px var(--sidebar-pick-drop)}
+[data-sidebar-lib-item] svg{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+[data-sidebar-lib-item] span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-sidebar-lib-dot]{width:7px;height:7px;border-radius:999px;flex:none;box-shadow:0 0 0 1px rgba(255,255,255,.35)}
+[data-sidebar-lib-item][aria-current="page"] [data-sidebar-lib-dot]{box-shadow:0 0 0 1.5px rgba(255,255,255,.85)}
+body:not([class~=drawer-open]) [data-sidebar-libraries-label]{display:none}
+body:not([class~=drawer-open]) [data-sidebar-lib-item]{justify-content:center;padding:0}
+body:not([class~=drawer-open]) [data-sidebar-lib-item] span:last-child,body:not([class~=drawer-open]) [data-sidebar-lib-dot]{display:none}
+@media (max-width:760px){
+  body:not([class~=drawer-open]) [data-sidebar-libraries-label]{display:block}
+  body:not([class~=drawer-open]) [data-sidebar-lib-item]{justify-content:flex-start;padding:0 12px}
+  body:not([class~=drawer-open]) [data-sidebar-lib-item] span:last-child,body:not([class~=drawer-open]) [data-sidebar-lib-dot]{display:inline-block}
+}
 @media (max-width:760px){
   body[class~=drawer-open]{--railW:0px}
   [data-sidebar-drawer]{width:min(320px,calc(100vw - 2 * var(--shell-frame-gap)))}

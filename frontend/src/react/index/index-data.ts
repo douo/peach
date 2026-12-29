@@ -12,6 +12,7 @@ import type { SortingState } from '@tanstack/react-table';
 import { firstGrapheme } from '@peach/legacy/core';
 
 import { apiGet } from '../../api';
+import { currentLibraryId } from '../../core/library-scope';
 import { TAG_PAGE_SIZE } from '../../tag-skeleton';
 import type { PeopleLayout, TagView } from '../../index-skeleton';
 import { IDENTITY_CATEGORIES } from '../../identity-filter';
@@ -181,11 +182,12 @@ export function indexSource(route: Pick<IndexRoute, 'kind' | 'q' | 'scope' | 'ca
   return { what: 'people', kind, q, ...(category && category !== 'all' ? { category } : {}) };
 }
 
-export const indexKey = (kind: IndexKind, q: string, category = 'all') =>
-  ['index', kind, q, ...(kind === 'tags' || category !== 'all' ? [category] : [])] as const;
+export const indexKey = (kind: IndexKind, q: string, category = 'all', library = currentLibraryId()) =>
+  ['index', kind, library, q, ...(kind === 'tags' || category !== 'all' ? [category] : [])] as const;
 
-export function indexUrl(kind: IndexKind, q: string, category: string, limit: number, offset: number, sort?: string): string {
+export function indexUrl(kind: IndexKind, q: string, category: string, limit: number, offset: number, sort?: string, library = currentLibraryId()): string {
   const params = new URLSearchParams({ kind, limit: String(limit), offset: String(offset) });
+  if (library) params.set('library', library);
   if (q) params.set('q', q);
   if (category !== 'all') params.set('category', category);
   if (sort) params.set('sort', sort);

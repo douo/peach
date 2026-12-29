@@ -50,6 +50,23 @@ import { useCatalogListPosition } from '../catalog-grid/catalog-list-position';
 import { CatalogColumnFilter, CatalogColumnRangeFilter } from '../catalog-grid/catalog-column-filter';
 import { CountBadge } from '../components/status-label';
 import { LibraryMenu, SidebarFoot } from './sidebar-chrome';
+import { isLocalOnlyUi } from '../../core/local-only-ui';
+import { currentLibraryId } from '../../core/library-scope';
+import { onLibraries, publishedLibraries, type LibraryRow } from '../../library-catalog';
+
+const LOCAL_ONLY_HIDDEN_NAV = new Set(['ai', 'follow', 'follow-manage', 'jav']);
+const LIBRARY_DOT_COLORS: Record<string, string> = {
+  rose: '#f43f5e',
+  amber: '#f59e0b',
+  sky: '#0ea5e9',
+  teal: '#14b8a6',
+  violet: '#8b5cf6',
+  orange: '#f97316',
+  blue: '#3b82f6',
+  green: '#22c55e',
+  pink: '#ec4899',
+  red: '#ef4444',
+};
 
 /* 首页那一项的键是空串；空串写进 dataTransfer 等于没写，给它一个占位。 */
 const HOME = '__home__';
@@ -95,46 +112,124 @@ export function SidebarSurface() {
 function Sidebar({ host: at, props: view, epoch }: { host: SidebarHost; props: SidebarProps; epoch: number }) {
   const version = useSyncExternalStore(at.store.subscribe, at.store.version);
   const chrome = at.chrome?.() ?? null;
+  const localOnly = isLocalOnlyUi();
+  const [libraries, setLibraries] = useState<readonly LibraryRow[] | null>(() => publishedLibraries());
+  useEffect(() => {
+    if (!localOnly) return;
+    setLibraries(publishedLibraries());
+    return onLibraries(rows => setLibraries(rows));
+  }, [localOnly]);
+  const librariesCount = localOnly ? (libraries?.length ?? 0) : 0;
   return (
     <>
       <div data-sidebar-head="" />
       {chrome ? <><SidebarFoot chrome={chrome} /><LibraryMenu chrome={chrome} store={at.store} /></> : null}
       {at.scroll.parentElement ? <SidebarWidth drawer={at.scroll.parentElement} openDrawer={at.openDrawer} /> : null}
-      <Navigation host={at} epoch={epoch} version={version} />
+      {localOnly ? <SidebarLibraryQuickNav libraries={libraries} /> : null}
+      <Navigation host={at} epoch={epoch} version={version} localOnly={localOnly} librariesCount={librariesCount} />
       {view.content ? <Groups key={view.content.kind} host={at} content={view.content}
         filters={view.filters} latest={view.latest} columns={view.columns} /> : null}
     </>
   );
 }
 
+/** 离线单机模式侧栏直出媒体库平铺列表 + 番组合集快捷入口（桌面 1 步 / 移动 2 步直达切库）。 */
+function SidebarLibraryQuickNav({ libraries }: { libraries: readonly LibraryRow[] | null }) {
+  if (!libraries?.length) return null;
+  const activeLib = currentLibraryId();
+  const isAnimeWall = typeof location !== 'undefined' && new URLSearchParams(location.search).get('anime_wall') === '1';
+  const switchTo = (id: string, name: string, extraSearch = '') => {
+    try {
+      sessionStorage.setItem('peach.library', id);
+      sessionStorage.setItem('peach.library-label', name);
+    } catch { /* ignore */ }
+    location.assign('/' + extraSearch);
+  };
+  const animeLib = libraries.find(lib => /动画|动漫|anime/i.test(lib.name));
+  return (
+    <div data-sidebar-libraries="" role="navigation" aria-label="媒体库快速切换">
+      <div data-sidebar-libraries-label="">媒体库</div>
+      <button
+        type="button"
+        data-sidebar-lib-item=""
+        aria-current={!activeLib && !isAnimeWall ? 'page' : undefined}
+        onClick={() => switchTo('', t('shell:libraryPicker.allLibraries'))}
+      >
+        <Icon name="database" />
+        <span>全部媒体库</span>
+      </button>
+      {libraries.map(lib => {
+        const dot = LIBRARY_DOT_COLORS[lib.color || ''] || '#64748b';
+        const active = activeLib === lib.id && !isAnimeWall;
+        return (
+          <button
+            key={lib.id}
+            type="button"
+            data-sidebar-lib-item=""
+            data-library-id={lib.id}
+            aria-current={active ? 'page' : undefined}
+            onClick={() => switchTo(lib.id, lib.name)}
+          >
+            <span data-sidebar-lib-dot="" style={{ backgroundColor: dot }} aria-hidden="true" />
+            <Icon name={lib.icon || 'film'} />
+            <span>{lib.name}</span>
+          </button>
+        );
+      })}
+      <button
+        type="button"
+        data-sidebar-lib-item=""
+        data-sidebar-anime-wall=""
+        aria-current={isAnimeWall ? 'page' : undefined}
+        onClick={() => switchTo(animeLib?.id || '', animeLib?.name || t('shell:libraryPicker.allLibraries'), '?anime_wall=1')}
+      >
+        <span data-sidebar-lib-dot="" style={{ backgroundColor: '#8b5cf6' }} aria-hidden="true" />
+        <Icon name="file-stack" />
+        <span>番组合集</span>
+      </button>
+    </div>
+  );
+}
+
 /* ── 导航 ── */
 
-function Navigation({ host: at, epoch, version }: { host: SidebarHost; epoch: number; version: number }) {
+function Navigation({ host: at, epoch, version, localOnly, librariesCount }: {
+  host: SidebarHost; epoch: number; version: number; localOnly: boolean; librariesCount: number;
+}) {
   const commit = useCommitNavigationOrder(at.store);
   const order = at.store.value.sidebarOrder;
   const byKey = new Map(at.navCatalog.map((item) => [item[0], item]));
-  const items = order.map((key) => byKey.get(key)).filter((item) => item !== undefined);
+  const items = order
+    .filter((key) => !localOnly || !LOCAL_ONLY_HIDDEN_NAV.has(key))
+    .map((key) => byKey.get(key))
+    .filter((item) => item !== undefined);
   const pressed = items.map(([key]) => at.navOn(key));
   const column = useRef<HTMLDivElement | null>(null);
   const pane = useRef<HTMLSpanElement | null>(null);
-  const glideKey = `${epoch}:${version}:${items.map(([key], index) => pressed[index] ? key || HOME : '').join(',')}`;
+  const glideKey = `${epoch}:${version}:${librariesCount}:${items.map(([key], index) => pressed[index] ? key || HOME : '').join(',')}`;
   const glide = useViewGlide(pane, column, '[data-nav]:is([aria-current="page"],[aria-pressed="true"])', glideKey, { axis: 'y' });
   const { sync } = glide;
+
+  /* 媒体库快捷区异步挂载或数量变动时立即原地重量滑块位置，避免玻璃药丸停在旧 Y 坐标压住媒体库列表。 */
+  useLayoutEffect(() => {
+    sync();
+  }, [librariesCount, sync]);
 
   /* 抽屉开合（桌面上宽度在 60 与 260 之间过渡）、滚动层改尺寸、标题行里品牌挪进来，都只重量、
      不动画；开合之后悬停的那一格不算数，回到当前项。 */
   useEffect(() => {
     const scroll = at.scroll, drawer = scroll.parentElement;
     const head = scroll.querySelector<HTMLElement>(':scope > [data-sidebar-head]');
+    const libs = scroll.querySelector<HTMLElement>(':scope > [data-sidebar-libraries]');
     const resize = new ResizeObserver(() => sync());
-    [drawer, scroll, head].forEach((node) => { if (node) resize.observe(node) });
+    [drawer, scroll, head, libs].forEach((node) => { if (node) resize.observe(node) });
     /* 开合事件在点击回调里同步发出，那一刻整页样式刚因开合类名变脏，当场量就是一次整树重算；
        挪到下一帧和尺寸观察器一起量。 */
     let frame = 0;
     const later = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; sync() }) };
     document.addEventListener('board:sidebar', later);
     return () => { resize.disconnect(); cancelAnimationFrame(frame); document.removeEventListener('board:sidebar', later) };
-  }, [at, sync]);
+  }, [at, sync, librariesCount]);
 
   const reorder = useSidebarReorder(column, order, commit, () => requestAnimationFrame(sync));
 

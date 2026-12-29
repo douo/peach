@@ -1,0 +1,181 @@
+/* 番组合集海报墙（自适应明暗主题，零 legacy 类名冲突） */
+[data-anime-series-wall] {
+  margin: 0 0 18px;
+  padding: 14px 16px 16px;
+  border-radius: 16px;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.22));
+  background: var(--surface, var(--ground, rgba(255, 255, 255, 0.72)));
+}
+
+[data-anime-wall-head] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+[data-anime-wall-title-wrap] {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+[data-anime-wall-title] {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink, currentColor);
+  letter-spacing: 0.01em;
+}
+
+[data-anime-wall-meta] {
+  font-size: 12.5px;
+  color: var(--muted, #71717a);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-anime-wall-actions] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+[data-anime-wall-btn] {
+  appearance: none;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.25));
+  background: transparent;
+  color: var(--ink-2, var(--ink, currentColor));
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+[data-anime-wall-btn]:hover {
+  background: var(--hover, rgba(128, 128, 128, 0.12));
+  border-color: var(--ink-2, currentColor);
+}
+
+[data-anime-wall-grid] {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(192px, 1fr));
+  gap: 12px;
+}
+
+[data-anime-wall-card] {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  padding: 0;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--line-soft, var(--line, rgba(128, 128, 128, 0.18)));
+  background: var(--ground, transparent);
+  color: var(--ink, currentColor);
+  cursor: pointer;
+  transition: transform 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+[data-anime-wall-card]:hover {
+  transform: translateY(-2px);
+  border-color: var(--color-accent-500, #3b82f6);
+  box-shadow: 0 8px 22px -12px rgba(0, 0, 0, 0.35);
+}
+
+[data-anime-wall-poster] {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: rgba(128, 128, 128, 0.12);
+  overflow: hidden;
+}
+
+[data-anime-wall-poster] img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+[data-anime-wall-badge] {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(6px);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-anime-wall-next] {
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #fff;
+  background: color-mix(in srgb, var(--color-accent-500, #2563eb) 88%, #000);
+}
+
+[data-anime-wall-bar] {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(0, 0, 0, 0.35);
+}
+
+[data-anime-wall-bar] > span {
+  display: block;
+  height: 100%;
+  background: var(--color-accent-500, #3b82f6);
+}
+
+[data-anime-wall-info] {
+  padding: 9px 11px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+[data-anime-wall-name] {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink, currentColor);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+[data-anime-wall-sub] {
+  font-size: 11.5px;
+  color: var(--muted, #71717a);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 640px) {
+  [data-anime-series-wall] {
+    padding: 12px;
+  }
+  [data-anime-wall-grid] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+}

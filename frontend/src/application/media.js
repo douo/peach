@@ -248,6 +248,7 @@ mediaState.itemDetailActions = {
     disposeStage(false);
   },
   openQueueItem:(queue,id,push=true)=>void openQueue(queue.kind,queue.filterId??queue.playlistId??queue.seedId,id,push,null,{autoplay:queue.autoplay}),
+  openItem:(id,autoplay=false)=>void openItem(id,true,null,null,false,null,null,autoplay?{time:0,autoplay:true}:null),
   // 盘回来了就按正常路径重开，不在半路挂播放器；开着的队列跟着留下。
   reopen:()=>{
     const it=presentedItem;

@@ -15,7 +15,7 @@ from collections import OrderedDict
 import threading
 import time
 from urllib.parse import urlsplit
-from . import access, distribution, interface_text, tunnel
+from . import access, distribution, interface_text, nas_mode, tunnel
 from .user_messages import message_fields
 from .web_entry import page_shell
 from .web_local_access import local_client
@@ -240,6 +240,8 @@ def origin_allowed(request, *, guard: str, tunnels: bool = True) -> bool:
     supplied = _origin_key(origin) if origin else None
     local = _origin_key(str(request.base_url))
     allowed = {local}
+    if local is not None and local[0] == "http" and nas_mode.request_is_https(request):
+        allowed.add(("https", local[1], None if local[2] == 443 else local[2]))
     if tunnels:
         allowed |= {_tunnel_origin(request), _named_origin(request)}
     matched = supplied is not None and supplied in allowed
@@ -339,7 +341,7 @@ def set_auth_cookie(response: Response, request: Request, *, days: int = 30, log
                                       password_login=login and not with_token and policy["mode"] == "password",
                                       **_client(request))
         response.set_cookie(access.COOKIE, value, max_age=max_age, path="/", httponly=True,
-                            samesite="lax", secure=request.url.scheme == "https")
+                            samesite="lax", secure=nas_mode.request_is_https(request))
         response.delete_cookie("tok", path="/")
 
 
@@ -458,6 +460,27 @@ async def login_submit(request: Request):
             return HTMLResponse(login_html(next_path, mode=mode, error=_page_error(fields, language), language=language),
                                 status_code=503)
         raise HTTPException(503, fields) from None
+    return response
+
+
+@router.post("/logout")
+def logout_submit(request: Request):
+    """主动登出当前浏览器会话：从设备记录撤销并清除签名 Cookie。"""
+    same_origin(request)
+    policy = _policy(request)
+    raw_cookie = request.cookies.get(access.COOKIE, "")
+    sess = sessions(request)
+    if raw_cookie and sess is not None and policy["mode"] in {"password", "legacy"}:
+        try:
+            sess.revoke_key(policy["revision"], access.digest(raw_cookie))
+        except OSError:
+            pass
+    response: Response = (RedirectResponse("/login", status_code=303)
+                          if _wants_page(request) else Response(status_code=204))
+    response.headers["Cache-Control"] = "no-store"
+    secure = nas_mode.request_is_https(request)
+    response.delete_cookie(access.COOKIE, path="/", httponly=True, samesite="lax", secure=secure)
+    response.delete_cookie("tok", path="/")
     return response
 
 

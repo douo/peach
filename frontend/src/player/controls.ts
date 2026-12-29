@@ -9,6 +9,7 @@ import { detailPlayer, resizeSoon } from './registry';
 import { PLAYER_PANEL_EVENT } from './stats';
 import type { PlayerItem, SourceQuality, VjsPlayer } from './types';
 import { SubtitleControls, languageName, subtitleIcon } from './subtitles';
+import { registerAssTrack } from './jassub-renderer';
 import { createSeekPreview } from './seek-preview';
 import { mountPlayerRotation } from './rotation';
 import { inNativePip, mountPlayerPipControl } from './pip';
@@ -786,12 +787,31 @@ export function mountPlayerSpinner(player: VjsPlayer): void {
  *  一律不设 default：自动打开某一条等于替用户选了语言，而同一部片常有简体、繁体、日语三条。
  *  Peach 字幕菜单只在有轨的时候出现；轨道挂在原生 video 上，随同一枚元素保留。 */
 export function mountPlayerSubtitles(player: VjsPlayer, assetId: number): void {
-  (api(`/api/assets/${assetId}/subtitles`) as Promise<{ subtitles?: { id: string; legacy_id?: string | null; playable?: boolean; src: string; language?: string; label: string }[] } | null>)
+  type TrackPayload = {
+    id: string; legacy_id?: string | null; playable?: boolean; src: string;
+    raw_src?: string; fonts?: string[]; format?: string; source?: string;
+    language?: string; label: string;
+  };
+  (api(`/api/assets/${assetId}/subtitles`) as Promise<{ subtitles?: TrackPayload[] } | null>)
     .then((payload) => {
       if (!player || player.isDisposed()) return;
+      const video = player.el().querySelector<HTMLVideoElement>('video');
       (payload?.subtitles || []).filter((track) => track.playable).forEach((track) => {
+        if (video && track.raw_src && (track.format === 'ass' || track.format === 'ssa')) {
+          registerAssTrack(video, {
+            id: track.id,
+            rawSrc: track.raw_src,
+            fonts: Array.isArray(track.fonts) ? track.fonts : [],
+            format: track.format,
+          });
+        }
+        const fmtTag = /\((?:ASS|SSA|VTT|SRT)\)$/i.exec(track.label || '')?.[0];
+        const baseLabel = track.source === 'embedded'
+          ? track.label
+          : (track.language ? languageName(track.language) : track.label);
+        const label = fmtTag && !baseLabel.endsWith(fmtTag) ? `${baseLabel} ${fmtTag}` : baseLabel;
         player.addRemoteTextTrack({ id: track.id, kind: 'subtitles', src: track.src, srclang: track.language || '',
-          label: track.language ? languageName(track.language) : track.label, default: false,
+          label, default: false,
           ...(track.legacy_id ? { legacyId: track.legacy_id } : {}) }, true);
       });
     }).catch(() => {});

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import time
 
 from . import media_libraries, settings_file
 from .follow_discovery import MAX_SUGGESTIONS, MAX_TERM_LENGTH
@@ -158,6 +159,42 @@ def _get_item(contract, args):
     return q_item(contract, int(args["id"]))
 
 
+ITEMS_UNREAD_TABLES = ("feed_source", "feed_item", "feed_discovery", "feed_discovery_entity", "search_history")
+
+
+def _get_items(contract, args):
+    """列表读缓存：排除 rand 随机排，按筛选参数 + 媒体库谓词 + 封面/海报目录版本 + 账本表代次核验。
+
+    任意前台写（评分、标签、喜欢、稍后看、播放次数、增删文件）均立刻失效；二次切库命中 <20ms。"""
+    if args.get("sort") == "rand":
+        return q_items(contract, args)
+    sort_key = str(args.get("sort") or "")
+    day = time.strftime("%Y%m%d") if sort_key in ("", "daily") else ""
+    if args.get("library"):
+        library_scope = repr(media_libraries.predicate(settings_file.active(), args["library"]))
+    else:
+        library_scope = repr(catalog_root_predicate(contract))
+    artwork = (
+        path_version(contract.cover_root),
+        path_version(contract.avatar_root),
+        path_version(contract.logo_root),
+        path_version(contract.poster_root),
+        path_version(contract.snapshot_root) if contract.snapshot_root is not None else None,
+        tuple(contract.database.media_roots),
+        library_scope,
+    )
+    tables = contract.ledger_tables_except(ITEMS_UNREAD_TABLES)
+    key = f"items:{day}:{sorted(args.items())!r}"
+    return contract.cached_lru(
+        key,
+        lambda: q_items(contract, args),
+        maxsize=128,
+        ttl=60,
+        tables=tables or None,
+        inputs=artwork,
+    )
+
+
 def _get_index(contract, args):
     return q_index(
         contract,
@@ -167,6 +204,7 @@ def _get_index(contract, args):
         max(int(args.get("offset", "0")), 0),
         args.get("category", ""),
         args.get("sort", ""),
+        library=args.get("library", ""),
     )
 
 
@@ -182,10 +220,10 @@ def _get_tops(contract, args):
     state = str(args.get("state", ""))
     # 横滚续接一页一页地要，页号必须进缓存键：不进的话第二页拿回的是第一页的答案。
     page = max(int(args.get("page", "0")), 0)
-    folders = {key: args[key] for key in ('folder', 'folder_recursive') if args.get(key)}
+    scoped = {key: args[key] for key in ('folder', 'folder_recursive', 'library') if args.get(key)}
     return contract.cached(
-        f"tops{n}p{page}{'-jav' if jav else ''}:{seed}:{state}:{sorted(folders.items())}",
-        lambda: q_tops(contract, n, jav=jav, seed=seed, state=state, page=page, filters=folders),
+        f"tops{n}p{page}{'-jav' if jav else ''}:{seed}:{state}:{sorted(scoped.items())}",
+        lambda: q_tops(contract, n, jav=jav, seed=seed, state=state, page=page, filters=scoped),
     )
 
 
@@ -442,7 +480,7 @@ GET_HANDLERS = {
     "/api/orphan-records": q_orphan_records,
     "/api/organize": q_organize,
     "/api/organize/example": q_organize_example,
-    "/api/items": q_items,
+    "/api/items": _get_items,
     "/api/catalog-membership/videos": q_catalog_assignment_videos,
     "/api/item": _get_item,
     "/api/parts": q_parts,

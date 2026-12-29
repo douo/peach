@@ -54,6 +54,7 @@ import { TagManager } from './tag-manager';
 import { NewCatalogProfile } from './catalog-membership';
 import { TagEditor, useTagStatusCounts } from './tag-operations';
 import { FilterActionButton } from '../components/filter-glass';
+import { isLocalOnlyUi } from '../../core/local-only-ui';
 import { t } from '../../i18n';
 import { ActionSpinner } from '../components/action-spinner';
 
@@ -213,12 +214,13 @@ export function IndexPage(props: IndexProps) {
 
   const changeLayout = (next: PeopleLayout) => { setLayout(next); props.savePreference({ layout: next }) };
 
+  const localOnly = isLocalOnlyUi();
   const tabs = kind === 'tags'
-    ? <SortableBoardTabs group="tags" tabs={SCOPE_TABS} value={scope} label={t('catalog:peopleIndex.tagScope')} onChange={(next) => {
+    ? (localOnly ? null : <SortableBoardTabs group="tags" tabs={SCOPE_TABS} value={scope} label={t('catalog:peopleIndex.tagScope')} onChange={(next) => {
       setPicked(new Set());
       // 在线标签全是英文，字母表才是它的形态；切过去时顺手换上，不必再点一次。
       go({ scope: next, category: 'all', view: next === 'online' && view === 'cloud' ? 'alphabet' : view });
-    }} />
+    }} />)
     : isCompany(kind) || kind === 'series'
         ? <BoardNavLinks tabs={MAKER_TABS} value={kind as 'studios' | 'agencies' | 'series'} label={t('catalog:peopleIndex.companyType')}
           hrefFor={(next) => indexPath({ ...route, kind: next })}
@@ -302,7 +304,7 @@ export function IndexPage(props: IndexProps) {
         {/* 标签页有筛选浮层，查找在浮层下排（`TagFilters`）；其余名册没有浮层，留在页头。 */}
         {kind !== 'tags' && !listView ? search : null}
       </div>
-      {kind === 'performers' || kind === 'creators' ? (
+      {!localOnly && (kind === 'performers' || kind === 'creators') ? (
         <BoardNavLinks tabs={PEOPLE_TABS} value={onlineAuthors ? 'online' : kind} label={t('catalog:peopleIndex.roster')}
           hrefFor={(next) => indexPath({ ...route, kind: next === 'online' ? 'performers' : next,
             scope: next === 'online' ? 'online' : 'local', category: 'all' })}

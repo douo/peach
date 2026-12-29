@@ -82,7 +82,7 @@ function helpers(patch: Partial<ItemDetailHelpers> = {}): ItemDetailHelpers {
 type RequestActions = StageItemRequest['actions'];
 function actions(): { [K in keyof RequestActions]: Mock<RequestActions[K]> } {
   return {
-    close: vi.fn(), present: vi.fn(), redirect: vi.fn(), openQueueItem: vi.fn(), reopen: vi.fn(),
+    close: vi.fn(), present: vi.fn(), redirect: vi.fn(), openQueueItem: vi.fn(), openItem: vi.fn(), reopen: vi.fn(),
     checkSource: vi.fn(async () => false), openSavedFollow: vi.fn(), openEntity: vi.fn(), openUnowned: vi.fn(), openRegion: vi.fn(),
     openTag: vi.fn(), addToPlaylist: vi.fn(), saveMix: vi.fn(), openPlaylists: vi.fn(),
     reveal: vi.fn(async () => ''), sync: vi.fn(async () => ({ text: '', removed: [] })), trashChanged: vi.fn(async () => {}),
@@ -280,6 +280,7 @@ describe('常驻组件', () => {
     vi.stubGlobal('fetch', vi.fn((url: string) => url === '/api/library-processing'
       ? Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'idle' }) })
       : url === '/api/local-players' ? Promise.resolve({ ok: true, status: 200, json: async () => ({ players: [] }) })
+      : url.endsWith('/anime-episodes') ? Promise.resolve({ ok: true, status: 200, json: async () => ({ is_series: false }) })
       : new Promise(resolve => { finish = resolve })));
     const opening = api.open(request(1));
     const dialog = q<HTMLDialogElement>('#stage')!;

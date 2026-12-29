@@ -21,6 +21,39 @@ from .repository import LedgerRepository, MediaAsset
 from .segments import HLS_SEGMENT_SECONDS
 
 
+def symlink_allowed_roots() -> tuple[Path, ...]:
+    """只读投影视图允许软链指向的真实媒体根（PEACH_SYMLINK_ALLOWED_ROOTS，冒号分隔）。"""
+    raw = os.environ.get("PEACH_SYMLINK_ALLOWED_ROOTS", "").strip()
+    if not raw:
+        return ()
+    roots: list[Path] = []
+    for part in raw.split(os.pathsep):
+        text = part.strip()
+        if not text:
+            continue
+        try:
+            roots.append(Path(text).resolve())
+        except OSError:
+            roots.append(Path(os.path.abspath(text)))
+    return tuple(roots)
+
+
+def within_allowed_roots(logical: Path, resolved: Path, allowed_roots: Sequence[Path]) -> Path | None:
+    """检查路径是否位于授权根内；支持只读软链投影指向 PEACH_SYMLINK_ALLOWED_ROOTS 内的真实媒体文件。"""
+    for root in allowed_roots:
+        if within_root(resolved, root):
+            return root
+    extra = symlink_allowed_roots()
+    if not extra:
+        return None
+    logical_root = next((root for root in allowed_roots if within_root(logical, root)), None)
+    if logical_root is None:
+        return None
+    if any(within_root(resolved, target) for target in extra):
+        return logical_root
+    return None
+
+
 def normalized_path(path: Path | str) -> Path:
     """账本路径翻译成本机可开的绝对路径，越界判断以它为准。
 
@@ -200,9 +233,11 @@ class FilesystemBackend:
                 raise MediaOffline(asset.id, remote.root_id) from None
             raise MediaUnavailable(asset.id)
         from . import media_io
+        logical = absolute_path(raw)
         path = self._normalized(asset.id, raw, thumbnail)
         roots = (self.snapshot_root,) if thumbnail else self.allowed_roots
-        root = next((root for root in roots if within_root(path, root)), None)
+        root = (next((root for root in roots if within_root(path, root)), None)
+                if thumbnail else within_allowed_roots(logical, path, roots))
         if root is None:
             self._raise_unavailable(asset.id, raw, thumbnail)
         key = media_io.mount_key(root)

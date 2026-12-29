@@ -139,8 +139,11 @@ def decode(payload: bytes):
 
     调用方手里常常只有字节（刚从站上取回来的一枚图标），不必先绕一趟 PIL 再转格式。
     """
-    import cv2
-    import numpy
+    try:
+        import cv2
+        import numpy
+    except ImportError:
+        return None
 
     if not payload:
         return None
@@ -172,7 +175,10 @@ def shows_a_face(payload: bytes, detector: "FaceDetector") -> Face | None:
 
 
 def _upscale(image, side: int = MIN_DETECT_SIDE):
-    import cv2
+    try:
+        import cv2
+    except ImportError:
+        return image
 
     height, width = image.shape[:2]
     longest = max(height, width)
@@ -304,8 +310,11 @@ class FaceDetector:
 
     def __init__(self, model: Path | None = None, *, score: float = DEFAULT_SCORE,
                  nms: float = DEFAULT_NMS, allow_download: bool = True) -> None:
-        import cv2
-        import numpy
+        try:
+            import cv2
+            import numpy
+        except ImportError as error:
+            raise FaceModelUnavailable("errors.faceDetect.detectorUnsupported") from error
 
         self._cv2 = cv2
         self.score = score

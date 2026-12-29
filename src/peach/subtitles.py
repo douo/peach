@@ -71,8 +71,34 @@ _COMPOUND_LANGUAGES = sorted((token for token in LANGUAGE_TOKENS if "-" in token
 #: 一个 stem 最多剥几层：`ABP-758.chs.forced` 是两层，再多就不像是 sidecar 命名了。
 _MAX_STRIPS = 3
 
-#: 配对判据。存判据名而不是置信度，理由见迁移 0027 的注释。
+#: 配对判据。存判据名而不是置信度，理由见迁移 0027 的注释（表约束限定在 exact/suffix/code/orphan）。
 EXACT, SUFFIX, CODE, ORPHAN = "exact", "suffix", "code", "orphan"
+
+_SE_RE = re.compile(r"(?:^|[^a-z0-9])s(\d{1,2})\s*e(\d{1,3})(?:v\d)?(?:$|[^a-z0-9])", re.I)
+_BRACKET_EP_RE = re.compile(r"[\[\(【（]\s*(?:ep\.?|#)?(\d{1,3})(?:v\d)?\s*[\]\)】）]", re.I)
+_PREFIX_EP_RE = re.compile(r"(?:第\s*(\d{1,3})\s*[话話集回]|(?:^|[\s._-])(?:ep|e)\.?\s*(\d{1,3})(?:v\d)?(?:$|[\s._-]))", re.I)
+_TRAILING_EP_RE = re.compile(r"(?:[\u4e00-\u9fff\u3040-\u30ff]|\s-\s)\s*(\d{2,3})(?:v\d)?(?:$|[\s._\-\[\(])")
+_NOISE_NUMBERS = frozenset({480, 576, 720, 1080, 2160, 264, 265})
+
+
+def _episode_identity(name: str) -> tuple[int | None, int] | None:
+    """从番剧文件名中提取 (季号或 None, 集号)，用于同目录中不同命名规则的外挂 ASS 配对。"""
+    stem = _stem(name)
+    match = _SE_RE.search(stem)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    # 去掉常见分辨率/编码/年份片段后再匹配独立集号
+    cleaned = re.sub(r"\b(?:19\d{2}|20\d{2}|2160p?|1080p?|720p?|480p?|x26[45]|h\.?26[45]|10bit|8bit|ma10p|hi10p)\b",
+                     " ", stem, flags=re.I)
+    for pattern in (_PREFIX_EP_RE, _BRACKET_EP_RE, _TRAILING_EP_RE):
+        for candidate in pattern.finditer(cleaned):
+            raw = next((group for group in candidate.groups() if group), "")
+            if not raw:
+                continue
+            number = int(raw)
+            if 0 < number <= 300 and number not in _NOISE_NUMBERS:
+                return None, number
+    return None
 
 
 @dataclass(frozen=True)
@@ -195,6 +221,23 @@ def pair(name: str, videos: Sequence[str]) -> tuple[str | None, str]:
         for video in ordered:
             if release_code_from_filename(video) == code:
                 return video, CODE
+    # 番剧外挂字幕常使用中文片名+集号（如 回復術士的重啟人生01-完全回復版.ass）对应英文压制组 MKV
+    ep = _episode_identity(name)
+    if ep is not None:
+        sub_season, sub_ep = ep
+        matched: list[str] = []
+        for video in ordered:
+            vep = _episode_identity(video)
+            if vep is None:
+                continue
+            vid_season, vid_ep = vep
+            if vid_ep != sub_ep:
+                continue
+            if sub_season is not None and vid_season is not None and sub_season != vid_season:
+                continue
+            matched.append(video)
+        if len(matched) == 1:
+            return matched[0], CODE
     return None, ORPHAN
 
 
@@ -286,7 +329,7 @@ def discover_sidecars(video: Path, video_suffixes: set[str]) -> list[dict]:
                     if wanted(entry.name) and not entry.is_dir and not entry.is_symlink]
         with os.scandir(video.parent) as entries:
             return [entry.name for entry in entries
-                    if wanted(entry.name) and entry.is_file(follow_symlinks=False)]
+                    if wanted(entry.name) and entry.is_file()]
 
     from . import media_io
     try:

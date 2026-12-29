@@ -13,8 +13,12 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import nas_mode
 from .ffmpeg import FFmpegResolver
-from .hardware_transcode import QUALITY_BITRATES, HardwareTranscoder, software_video_output
+from .hardware_transcode import (
+    QUALITY_BITRATES, HardwareTranscoder, is_high_bit_depth,
+    software_video_output, vaapi_decode_codecs, vaapi_skip_high_bit_depth,
+)
 from .mkvindex import keyframe_seconds as mkv_keyframe_seconds
 from .mp4index import keyframe_seconds, segment_plan
 from .streaming import StreamSessionRegistry, _cancel_and_wait, _wait_for_tasks
@@ -22,7 +26,19 @@ from .smb_media import input_url
 
 HLS_SEGMENT_SECONDS = 6
 # 片段缓存上限。超了按最后访问时间淘汰；片段可再生，丢了只是重跑一次 FFmpeg。
-DEFAULT_CACHE_BYTES = 2 << 30
+def _default_cache_bytes() -> int:
+    raw = os.environ.get("PEACH_HLS_CACHE_MAX_MB", "").strip()
+    if raw:
+        try:
+            mb = int(raw)
+            if mb > 0:
+                return mb * 1024 * 1024
+        except ValueError:
+            pass
+    return 2 << 30
+
+
+DEFAULT_CACHE_BYTES = _default_cache_bytes()
 PLAN_CACHE_LIMIT = 256
 SESSION_PLAN_LIMIT = 64
 CODEC_CACHE_LIMIT = 256
@@ -47,16 +63,33 @@ def _first_video_pts(ffprobe: Path, source: Path) -> float:
     return timestamp
 
 
-def _probe_video_codec(ffprobe: Path, source: Path) -> str:
-    """问 ffprobe 要第一条视频流的编码名。问不出来返回空串，调用方按软件解码处理。"""
+def _probe_video_stream(ffprobe: Path, source: Path) -> tuple[str, str]:
+    """问 ffprobe 要第一条视频流的 (codec_name, pix_fmt)。问不出来返回空串，调用方按软件解码处理。"""
     command = (str(ffprobe), "-v", "error", "-select_streams", "v:0", "-show_entries",
-               "stream=codec_name", "-of", "default=nw=1:nk=1", input_url(source))
+               "stream=codec_name,pix_fmt", "-of", "json", input_url(source))
     try:
         result = subprocess.run(command, capture_output=True, timeout=PROBE_TIMEOUT_SECONDS,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     except (OSError, subprocess.SubprocessError):
-        return ""
-    return result.stdout.decode("utf-8", "replace").strip().lower() if result.returncode == 0 else ""
+        return "", ""
+    if result.returncode != 0:
+        return "", ""
+    try:
+        streams = json.loads(result.stdout.decode("utf-8", "replace")).get("streams") or []
+    except (ValueError, AttributeError):
+        return "", ""
+    if not streams:
+        return "", ""
+    stream = streams[0] or {}
+    return str(stream.get("codec_name") or "").strip().lower(), str(stream.get("pix_fmt") or "").strip().lower()
+
+
+def _probe_video_codec(ffprobe: Path, source: Path) -> str:
+    """兼容旧调用方：返回第一条视频流编码名。"""
+    return _probe_video_stream(ffprobe, source)[0]
+
+
+_DEFAULT_PROBE_VIDEO_CODEC = _probe_video_codec
 
 
 class SessionPlans:
@@ -151,7 +184,8 @@ class HlsSegmentService:
         self.prefer_hardware = prefer_hardware
         self.hardware = hardware if hardware is not None else HardwareTranscoder(enabled=prefer_hardware)
         # 每个分片请求都会起一个 FFmpeg；播放器本身就并发预取，多设备同看能把机器打满。
-        self._limit = max_concurrent or max(1, (os.cpu_count() or 4) // 2)
+        configured_limit = nas_mode.hls_max_concurrent()
+        self._limit = max_concurrent or configured_limit or max(1, (os.cpu_count() or 4) // 2)
         self._semaphore: asyncio.Semaphore | None = None
         self._plans: OrderedDict[tuple, list[tuple[float, float]]] = OrderedDict()
         self._codecs: OrderedDict[tuple, str] = OrderedDict()
@@ -177,23 +211,29 @@ class HlsSegmentService:
             return (str(source), 0, 0)
         return (str(source), stat.st_size, int(stat.st_mtime))
 
-    async def video_codec(self, source: Path) -> str:
-        """片源的视频编码名；探测不到返回空串。按 (路径, 大小, mtime) 缓存。
-
-        只有重编码路径问这一句，用来决定敢不敢把解码交给显卡。探测本身在线程里跑：
-        片源在挂载网盘上时 ffprobe 要几百毫秒，占着事件循环会卡住同时在放的其它片。
-        """
+    async def video_stream(self, source: Path) -> tuple[str, str]:
+        """片源的 (codec_name, pix_fmt)；探测不到返回 ('', '')。按 (路径, 大小, mtime) 缓存。"""
         key = await asyncio.to_thread(self.fingerprint, source)
         cached = self._codecs.get(key)
         if cached is not None:
             self._codecs.move_to_end(key)
-            return cached
+            return cached if isinstance(cached, tuple) else (str(cached), "")
         choice = self.resolver.ffprobe()
-        codec = await asyncio.to_thread(_probe_video_codec, choice.path, source) if choice else ""
+        if choice:
+            if _probe_video_codec is not _DEFAULT_PROBE_VIDEO_CODEC:
+                info = (await asyncio.to_thread(_probe_video_codec, choice.path, source), "")
+            else:
+                info = await asyncio.to_thread(_probe_video_stream, choice.path, source)
+        else:
+            info = ("", "")
         while len(self._codecs) >= CODEC_CACHE_LIMIT:
             self._codecs.popitem(last=False)
-        self._codecs[key] = codec
-        return codec
+        self._codecs[key] = info
+        return info
+
+    async def video_codec(self, source: Path) -> str:
+        """片源的视频编码名；探测不到返回空串。"""
+        return (await self.video_stream(source))[0]
 
     def plan(self, source: Path, duration: float, *, stat=None) -> list[tuple[float, float]] | None:
         """返回分片计划；读不到关键帧就返回 None，由调用方回退标准 Range。"""
@@ -263,14 +303,30 @@ class HlsSegmentService:
         finally:
             self._evicting = False
 
+    def _effective_max_height(self, transcode: bool, codec: str, pix_fmt: str) -> int:
+        if not transcode:
+            return 0
+        max_height = self.hardware.max_height()
+        sw_cap = nas_mode.sw_decode_max_height()
+        if sw_cap in QUALITY_BITRATES:
+            needs_sw_decode = (
+                (vaapi_skip_high_bit_depth() and is_high_bit_depth(pix_fmt))
+                or (bool(codec) and codec not in vaapi_decode_codecs())
+            )
+            if needs_sw_decode and (max_height == 0 or max_height > sw_cap):
+                return sw_cap
+        return max_height
+
     def _cached_target(self, source: Path, asset_id: int, index: int,
-                       transcode: bool, audio_transcode: bool = False) -> tuple[Path, bool, int]:
+                       transcode: bool, audio_transcode: bool = False,
+                       max_height: int | None = None) -> tuple[Path, bool, int]:
         """分片缓存的位置、是否已有，以及这一段按哪一档画质上限编码；命中即续期。
 
         画质上限只在这里读一次，缓存位置和编码命令用同一个值：中途改了设置，也不会把新一档的
         片段写进旧一档的目录。要 stat 片源（可能在网盘上），只在线程里调。
         """
-        max_height = self.hardware.max_height() if transcode else 0
+        if max_height is None:
+            max_height = self.hardware.max_height() if transcode else 0
         target = self.cached_path(source, asset_id, index, transcode=transcode, max_height=max_height,
                                   **({"audio_transcode": True} if audio_transcode and not transcode else {}))
         if target.is_file() and target.stat().st_size:
@@ -292,9 +348,15 @@ class HlsSegmentService:
         audio_transcode: bool = False,
     ) -> Path:
         # 缓存位置要 stat 片源：网盘忙时一次 stat 能卡几秒，放在事件循环上会停住整个服务的发送。
+        # 当配置了 PEACH_SW_DECODE_MAX_HEIGHT（如 J1900 软解 10-bit HEVC 降 720p）时，先查缓存的 codec/pix_fmt 定档。
+        codec = pix_fmt = ""
+        explicit_max: int | None = None
+        if transcode and nas_mode.sw_decode_max_height():
+            codec, pix_fmt = await self.video_stream(source)
+            explicit_max = self._effective_max_height(True, codec, pix_fmt)
         target, hit, max_height = await asyncio.to_thread(
             self._cached_target, source, asset_id, index, transcode,
-            **({"audio_transcode": True} if audio_transcode else {}))
+            audio_transcode=audio_transcode, max_height=explicit_max)
         if hit:
             return target
         consumer = asyncio.current_task()
@@ -350,12 +412,12 @@ class HlsSegmentService:
         if registry.is_cancelled(session):
             raise SegmentCancelled(session)
         target.parent.mkdir(parents=True, exist_ok=True)
-        codec = await self.video_codec(source) if transcode and self.hardware.enabled else ""
+        codec, pix_fmt = (await self.video_stream(source)) if transcode and self.hardware.enabled else ("", "")
         detail = ""
         async with self._gate():
             attempts = await asyncio.to_thread(
                 self._attempts, choice.path, source, start, duration, transcode, codec, max_height,
-                audio_transcode=audio_transcode,
+                audio_transcode=audio_transcode, pix_fmt=pix_fmt,
             )
             for name, build in attempts:
                 temporary = target.with_name(f"{uuid.uuid4().hex}.tmp.ts")
@@ -424,7 +486,8 @@ class HlsSegmentService:
                 part.unlink(missing_ok=True)
 
     def _attempts(self, ffmpeg: Path, source: Path, start: float, duration: float,
-                  transcode: bool, codec: str = "", max_height: int = 0, *, audio_transcode: bool = False):
+                  transcode: bool, codec: str = "", max_height: int = 0, *, audio_transcode: bool = False,
+                  pix_fmt: str = ""):
         """依次尝试的命令，每项是 (名字, 接收临时文件路径的构造函数)。
 
         封装复制只有一种，不受画质上限影响。重编码与整片转码共享可用硬件后端，最后回退 libx264；
@@ -459,7 +522,7 @@ class HlsSegmentService:
         audio = ["-c:a", "aac", "-b:a", "160k", "-output_ts_offset", f"{start:.3f}"]
         attempts = []
         for encoder in self.hardware.encoders(ffmpeg):
-            for attempt in encoder.attempts(codec, max_height):
+            for attempt in encoder.attempts(codec, max_height, pix_fmt=pix_fmt):
                 attempts.append((attempt.name, lambda out, attempt=attempt:
                                  prefix + list(attempt.before_input) + window + mapping
                                  + list(attempt.output) + audio + mux + [str(out)]))

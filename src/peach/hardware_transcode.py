@@ -19,6 +19,24 @@ VIDEOTOOLBOX_DECODE_CODECS = frozenset({"h264", "hevc", "av1", "prores"})
 D3D11_DECODE_CODECS = CUDA_DECODE_CODECS
 #: Linux 抽帧的 VAAPI 解码沿用同一份名单，理由同上。
 VAAPI_DECODE_CODECS = CUDA_DECODE_CODECS
+#: 10/12/16-bit 像素格式后缀/特征，旧代核显（如 Intel Gen7 J1900）不支持其 VA-API 硬解。
+_HIGH_BIT_DEPTH_TOKENS = ("10le", "10be", "p010", "12le", "12be", "p012", "16le", "16be", "p016")
+
+
+def vaapi_decode_codecs() -> frozenset[str]:
+    """允许走 VA-API 硬解的编码集合；可通过 PEACH_VAAPI_DECODE_CODECS=h264 收缩适配旧核显。"""
+    raw = os.environ.get("PEACH_VAAPI_DECODE_CODECS", "").strip()
+    if not raw:
+        return VAAPI_DECODE_CODECS
+    if raw.lower() in {"none", "off", "0"}:
+        return frozenset()
+    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
+def is_high_bit_depth(pix_fmt: str) -> bool:
+    """判断像素格式是否为 10-bit 及以上（含 yuv420p10le / p010le 等）。"""
+    fmt = (pix_fmt or "").strip().lower()
+    return bool(fmt) and any(token in fmt for token in _HIGH_BIT_DEPTH_TOKENS)
 #: AMF 只认 AMD 显卡上的 D3D11 设备，混合显卡机器上默认序号常是别家，按序号逐个试。
 D3D11_ADAPTER_PROBES = 4
 BACKENDS = ("auto", "software", "nvenc", "amf", "qsv", "vaapi", "videotoolbox")
@@ -118,9 +136,20 @@ def vaapi_devices(configured: str = "") -> list[str]:
     return [configured] if configured else sorted(p.as_posix() for p in Path("/dev/dri").glob("renderD*"))
 
 
-def vaapi_decode_options(codec: str, device: str) -> tuple[str, ...]:
+def vaapi_skip_high_bit_depth() -> bool:
+    """当显式配置 PEACH_VAAPI_DECODE_CODECS / PEACH_VAAPI_NO_10BIT 或使用 i965 驱动时跳过 10-bit 硬解。"""
+    if os.environ.get("PEACH_VAAPI_NO_10BIT", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    if os.environ.get("LIBVA_DRIVER_NAME", "").strip().lower() == "i965":
+        return True
+    return bool(os.environ.get("PEACH_VAAPI_DECODE_CODECS", "").strip())
+
+
+def vaapi_decode_options(codec: str, device: str, *, pix_fmt: str = "") -> tuple[str, ...]:
     """Linux 显卡解码。同 D3D11VA，不指定输出格式，解出的帧回到内存交给缩放与 JPEG 编码。"""
-    if codec not in VAAPI_DECODE_CODECS:
+    if codec not in vaapi_decode_codecs():
+        return ()
+    if vaapi_skip_high_bit_depth() and is_high_bit_depth(pix_fmt):
         return ()
     return ("-hwaccel", "vaapi", "-hwaccel_device", device)
 
@@ -214,7 +243,7 @@ class HardwareEncoder:
     #: QSV 整链探测通过：解码、缩放与编码都在 Intel 显卡上。
     gpu_frames: bool = False
 
-    def attempts(self, codec: str, max_height: int = 0) -> tuple[HardwareAttempt, ...]:
+    def attempts(self, codec: str, max_height: int = 0, *, pix_fmt: str = "") -> tuple[HardwareAttempt, ...]:
         """依次尝试的命令片段；最后一项总是软件解码，探测靠它喂合成画面。
 
         `d3d11va` 只解码不编码，这里只给探测用的建设备命令，解码参数见
@@ -269,14 +298,34 @@ class HardwareEncoder:
         else:
             output = ("-c:v", "h264_vaapi", "-qp", "21")
         vaapi_scale = f"scale_vaapi={scale_size(max_height)}:format=nv12" if capped else "scale_vaapi=format=nv12"
+        explicit_codecs = bool(os.environ.get("PEACH_VAAPI_DECODE_CODECS", "").strip())
+        skip_hw_decode = (vaapi_skip_high_bit_depth() and is_high_bit_depth(pix_fmt)) or (
+            codec not in vaapi_decode_codecs() if (explicit_codecs or codec) else False
+        )
+        from . import nas_mode
+        fast_sw = bool(codec) and skip_hw_decode and nas_mode.vaapi_fast_sw_decode()
+        sw_scale = (
+            f"scale={scale_size(max_height)}:flags=fast_bilinear,"
+            if (capped and fast_sw) else (f"scale={scale_size(max_height)}," if capped else "")
+        )
+        # 软解 + VA-API 硬编时显式 -threads 0 放开全部 CPU 核给 10-bit HEVC/Hi10P 软解；
+        # 低功耗 NAS 开启 PEACH_VAAPI_FAST_SW_DECODE=1 时再叠 -skip_loop_filter all -flags2 fast、fast_bilinear 与 -qp 26 -bf 0。
+        vaapi_encode_before = (
+            device + ("-threads", "0", "-skip_loop_filter", "all", "-flags2", "fast")
+            if fast_sw else device + ("-threads", "0")
+        )
+        vaapi_encode_codec = ("-c:v", "h264_vaapi", "-qp", "26", "-bf", "0") if fast_sw else output
+        vaapi_encode = HardwareAttempt("vaapi-encode", vaapi_encode_before,
+                                       ("-vf", f"{sw_scale}format=nv12,hwupload") + vaapi_encode_codec)
+        if skip_hw_decode:
+            return (vaapi_encode,)
         return (
             HardwareAttempt(
                 "vaapi", device + ("-hwaccel", "vaapi", "-hwaccel_device", self.device,
                                     "-hwaccel_output_format", "vaapi"),
                 ("-vf", vaapi_scale) + output,
             ),
-            HardwareAttempt("vaapi-encode", device,
-                            ("-vf", f"{scale + ',' if capped else ''}format=nv12,hwupload") + output),
+            vaapi_encode,
         )
 
 

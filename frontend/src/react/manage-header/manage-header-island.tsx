@@ -14,6 +14,7 @@ import { flushSync } from 'react-dom';
 
 import { manageHeaderView, type ManageHeaderProps, type ManageHeaderView } from '../../manage-header';
 import { MANAGE_MENU_SECTIONS, normalizeManageOrder } from '../../application/navigation-items';
+import { isLocalOnlyUi } from '../../core/local-only-ui';
 import { useSidebarReorder } from '../sidebar/use-sidebar-reorder';
 import { useCommitNavigationOrder } from '../sidebar/sidebar-order';
 import { Icon } from '../settings-panel/icon';
@@ -76,7 +77,9 @@ function ManageBar({ host: at, pressed: key, menu }: Pick<ManageHeaderProps, 'me
   const order = normalizeManageOrder(at.store.value.manageOrder);
   const commit = useCommitNavigationOrder(at.store, 'manageOrder');
   const reorder = useSidebarReorder(row, order, commit, () => {}, 'x', 'manage');
-  const items = order.flatMap(entry => menu.filter(([value]) => value === entry));
+  const localOnly = isLocalOnlyUi();
+  const visibleMenu = localOnly ? menu.filter(([entry]) => entry !== 'follow') : menu;
+  const items = order.flatMap(entry => visibleMenu.filter(([value]) => value === entry));
 
   useLayoutEffect(() => {
     revealInRow(row.current, row.current?.querySelector<HTMLElement>('[data-manage][aria-current="page"]'));

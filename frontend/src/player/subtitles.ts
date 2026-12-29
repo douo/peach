@@ -4,6 +4,7 @@ import { postWithProgress } from '../core/upload';
 import { api, esc, icon } from '@peach/legacy/core';
 import { setActionBusy, spinnerHtml } from '@peach/legacy/ui';
 import { CAPTION_OPTIONS, mountCaptionStyle, type CaptionKey } from './subtitle-style';
+import { mountJassubOverlay, type JassubOverlayHandle } from './jassub-renderer';
 import type { VjsPlayer } from './types';
 import { MAX_SUBTITLE_OFFSET_MS, SubtitleSession } from './subtitle-memory';
 import { playerMemory } from './memory';
@@ -37,6 +38,7 @@ export class SubtitleControls {
   private cleanup = new AbortController();
   private request: AbortController | null = null;
   private session: SubtitleSession;
+  private jassub: JassubOverlayHandle;
   private last: TextTrack | null = null;
   private page = '';
   private generation = 0;
@@ -72,6 +74,7 @@ export class SubtitleControls {
       this.hide(); this.cleanup.abort();
     });
     this.session = new SubtitleSession(player, video, () => { this.sync(); if (this.page === 'tracks') this.show(0) });
+    this.jassub = mountJassubOverlay(player, video, this.cleanup.signal, track => this.session.offset(track));
     this.sync();
   }
 
@@ -83,6 +86,7 @@ export class SubtitleControls {
     this.cc.setAttribute('aria-pressed', String(!!active));
     this.cc.setAttribute('aria-label', active ? t('catalog:subtitles.turnOff') : t('catalog:subtitles.turnOn'));
     if (active) this.last = active;
+    this.jassub?.sync();
   }
   private select(track: TextTrack | null) {
     this.request?.abort();

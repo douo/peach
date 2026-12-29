@@ -783,7 +783,7 @@ def background_issues(request: Request, _args: dict[str, str] = Depends(require_
 
 @router.get("/api/notification-context")
 def notification_context(request: Request, _args: dict[str, str] = Depends(require_auth)):
-    from . import access
+    from . import access, nas_mode
     from .web_local_access import local_client
     from .startup_diagnostics import snapshot
     from .settings_file import active
@@ -792,7 +792,8 @@ def notification_context(request: Request, _args: dict[str, str] = Depends(requi
     local = local_client(request)
     settings = state.settings
     result = {
-        "lan_without_password": local and settings.configured and settings.host in {"0.0.0.0", "::"}
+        "lan_without_password": (not nas_mode.local_only_ui()) and local and settings.configured
+        and settings.host in {"0.0.0.0", "::"}
         and access.load(settings.access_path)["mode"] == "open",
         "startup": None,
     }

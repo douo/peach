@@ -316,6 +316,8 @@ export interface ItemDetailActions {
   redirect(to: ItemDetailRedirect): void;
   /** 队列里点另一条：舞台上的播放器要先拆、地址要换，经壳重挂。`push` 为假时不推地址。 */
   openQueueItem(queue: QueueRef, id: number, push?: boolean): void;
+  /** 原地打开另一部作品（如番剧选集切换与自动连播）。 */
+  openItem(id: number, autoplay?: boolean): void;
   /** 把媒体框交给舞台挂播放器：`<video>` 由舞台建在框里、交给 Video.js，不进这棵 React 树——
    *  从小窗展开回来时同一个实例要整块搬进这块框。返回的清理在这块媒体区卸下时调。签名与关注
    *  详情同一个：作品详情没有「第几份媒体」，`media` 传 null；`autoplay` 不给就按设置，计费

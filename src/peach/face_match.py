@@ -51,7 +51,17 @@ def ensure_model(path: Path | None = None, *, allow_download: bool = True) -> Pa
 
 def cosine(one, other) -> float:
     """两条特征的余弦相似度。任一条是零向量就是 0。"""
-    import numpy
+    try:
+        import numpy
+    except ImportError:
+        import math
+        first = [float(x) for x in one]
+        second = [float(x) for x in other]
+        if len(first) != len(second) or not first:
+            return 0.0
+        n1 = math.sqrt(sum(a * a for a in first))
+        n2 = math.sqrt(sum(b * b for b in second))
+        return sum(a * b for a, b in zip(first, second)) / (n1 * n2) if n1 > 0 and n2 > 0 else 0.0
 
     first = numpy.asarray(one, dtype=numpy.float64).ravel()
     second = numpy.asarray(other, dtype=numpy.float64).ravel()
@@ -64,8 +74,11 @@ class FaceEmbedder:
 
     def __init__(self, model: Path | None = None, *, detector: FaceDetector | None = None,
                  allow_download: bool = True) -> None:
-        import cv2
-        import numpy
+        try:
+            import cv2
+            import numpy
+        except ImportError as error:
+            raise face_detect.FaceModelUnavailable("errors.faceMatch.recognizerUnsupported") from error
 
         self._cv2 = cv2
         self.model_path = ensure_model(model, allow_download=allow_download)
@@ -105,7 +118,10 @@ class FaceEmbedder:
                                 interpolation=self._cv2.INTER_CUBIC)
 
     def _feature(self, source, best):
-        import numpy
+        try:
+            import numpy
+        except ImportError as error:
+            raise face_detect.FaceModelUnavailable("errors.faceMatch.recognizerUnsupported") from error
 
         rows, cols = source.shape[:2]
         points = [value * (cols if index % 2 == 0 else rows)

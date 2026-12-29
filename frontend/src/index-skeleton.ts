@@ -11,6 +11,7 @@ import { boardTabsHtml, fitSkeleton, iconSwitchHtml, indexSkeletonHtml } from '@
 import { FILTER_WAITING, filterAlphabetSkeletonHtml, filterDropdownSkeletonHtml, filterSearchSkeletonHtml } from './filter-controls-skeleton';
 import { identityFilterSkeletonHtml } from './identity-filter';
 import { islandButton, islandShortcutsEntry, islandSearchInput } from './island-skeleton';
+import { isLocalOnlyUi } from './core/local-only-ui';
 import { t } from './i18n';
 
 export type IndexPageKind = 'performers' | 'creators' | 'studios' | 'agencies' | 'series' | 'tags';
@@ -99,6 +100,9 @@ export function indexPlaceholderHtml({ kind, q, scope, view, category }: IndexPa
       ${islandButton({ variant: 'secondary', glyph: profile === 'performer' ? 'user-add' : 'file-add', label: t('catalog:membership.create.' + profile), attrs: disabled })}
       ${profile === 'tag' ? '' : islandButton({ variant: 'ghost', glyph: 'pencil', label: t('catalog:membership.manage'), attrs: disabled })}
     </div>` : '';
+  const localOnly = isLocalOnlyUi();
+  const peopleTabs = localOnly ? PEOPLE_INDEX_TABS.filter(([value]) => value !== 'online') : PEOPLE_INDEX_TABS;
+  const effectiveScope = localOnly ? 'local' : scope;
   return `<div class="ihead peach-react" data-index-head>
       <h2 class="disp indexheading">${title}</h2>
       ${people ? '<span class="mono" id="indexCount"><span class="countskeleton"></span></span>' : ''}${switcher}
@@ -107,11 +111,11 @@ export function indexPlaceholderHtml({ kind, q, scope, view, category }: IndexPa
       ${actions}
       ${people ? `<div data-index-search class="ml-auto min-w-0 max-w-80 flex-1">${islandSearchInput('', q, t('catalog:peopleIndex.filterTitle', { title: noun }))}</div>` : ''}
     </div>
-    ${kind === 'tags' ? tabs(INDEX_SCOPES, scope, t('catalog:peopleIndex.tagScope')) : kind === 'performers' || kind === 'creators'
-      ? tabs(PEOPLE_INDEX_TABS, kind === 'performers' && scope === 'online' ? 'online' : kind, t('catalog:peopleIndex.roster'))
+    ${kind === 'tags' ? (localOnly ? '' : tabs(INDEX_SCOPES, effectiveScope, t('catalog:peopleIndex.tagScope'))) : kind === 'performers' || kind === 'creators'
+      ? tabs(peopleTabs, kind === 'performers' && effectiveScope === 'online' ? 'online' : kind, t('catalog:peopleIndex.roster'))
       : company ? tabs(MAKER_INDEX_KINDS, kind, t('catalog:peopleIndex.companyType')) : ''}
-    ${kind === 'tags' ? tagFilterSkeletonHtml(view, scope === 'online', q) : ''}
-    ${kind === 'performers' && scope !== 'online' ? identityFilterSkeletonHtml(category) : ''}
+    ${kind === 'tags' ? tagFilterSkeletonHtml(view, effectiveScope === 'online', q) : ''}
+    ${kind === 'performers' && effectiveScope !== 'online' ? identityFilterSkeletonHtml(category) : ''}
     ${indexSkeletonHtml({ kind, layout, mode: view })}`;
 }
 

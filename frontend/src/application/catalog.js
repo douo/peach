@@ -9,7 +9,8 @@ import { censorOn, preferencesState, refreshAll, replaceCatalogAddress, sidebarF
 import { $, STATE_ROUTES, api, isCatalogPath, leadingGraphemes } from '../core';
 import { barsContext, detailReturnBarsContext, notifyShell, pageOpens, selectMode, selected, state, writeShell } from './../shell/index';
 import { receiptsState } from './receipts.js';
-import { fetchBars, fetchTopsPage } from './../catalog-bars';
+import { fetchBars, fetchFacets, fetchTops, fetchTopsPage } from './../catalog-bars';
+import { currentLibraryId } from '../core/library-scope';
 import { confirmModal, dissolveValue, fitSkeleton, wireHorizontalScroller } from '../ui-kit';
 import { navigationState, paintSidebar, syncNavigation } from './navigation.js';
 import { disposeStage, mediaState, openEditions, openItem, openMix, openParts, openTok } from './media.js';
@@ -135,16 +136,14 @@ export async function rateCatalogItem(it,star,onChange,signal){
   }catch(error){if(!signal?.aborted)receiptsState.actionFailure(tr('shell:ratingAction.label'),error);throw error}
 }
 
-export async function getBarsData(context){
-  // JAV 模式的顶部三层与筛选面板要跟着收窄，否则会列出只出现在创作者作品里的
-  // 女优和厂牌，点进去却是空的。口径进键，换了口径就是另一份。
+export function facetQueryParams(context){
   const facetParams=new URLSearchParams();
   if(javActive())facetParams.set('jav','1');
+  const activeLib=currentLibraryId();
+  if(activeLib)facetParams.set('library',activeLib);
   if(context.type==='entity'){
     facetParams.set('scope_kind',context.kind);facetParams.set('scope_name',context.name)
   }else if(context.type==='item')facetParams.set('id',String(context.id));
-  // 已标记/稍后看这类状态页也是一个更窄的集合。不传的话，上面那排头像和
-  // 标签条走的是全库口径，列出来的人和标签在本页一个作品都没有。
   if(context.type==='home'&&state.state)facetParams.set('state',state.state);
   if(context.type!=='item'){
     const filters=entityState.activeFilterState();
@@ -152,8 +151,11 @@ export async function getBarsData(context){
       if(filters[key])facetParams.set(key,filters[key]);
     });
   }
-  // 顶部三层跟着「换一批」的同一个种子走，刷新后才真的换人。
-  return fetchBars(facetParams.toString(),catalogState.topsQueryParams(context).toString());
+  return facetParams;
+}
+
+export async function getBarsData(context){
+  return fetchBars(facetQueryParams(context).toString(),catalogState.topsQueryParams(context).toString());
 }
 
 function sidebarColumns(context,filters){
@@ -344,12 +346,27 @@ export async function buildBars(){
      所以详情不碰表面的条，列表的口径和那份缓存原样留着等他回来。 */
   if(barsContext.type==='item')return;
   const context=currentBarsContext(),filterState=entityState.activeFilterState();
-  const signature=JSON.stringify([context,filterState,state.state||'',state.seed||'',javActive()]);
+  const activeLib=currentLibraryId();
+  const signature=JSON.stringify([context,filterState,state.state||'',state.seed||'',javActive(),activeLib]);
   renderBarsLoading(filterState,requestSeq);
-  // 两个聚合查询互不依赖。冷启动各需约 1 秒，串行会让手机首屏白等；
-  // 并行取回后再一次性绘制顶部与抽屉。
+  // 解除 Promise.all 耦合：/api/tops 通常 <200ms 返回，到即刻渲染艺人/厂牌条；/api/facets 并行到位后再更新标签与侧栏。
+  const scopeStr=facetQueryParams(context).toString();
+  const topsStr=catalogState.topsQueryParams(context).toString();
+  const facetsPromise=fetchFacets(scopeStr);
+  const topsPromise=fetchTops(topsStr,scopeStr);
+  topsPromise.then(topsEarly=>{
+    if(requestSeq!==catalogState.barsRequestSeq)return;
+    rememberRepresentatives(topsEarly.performers);
+    rememberRepresentatives(topsEarly.studios);
+    catalogState.catalogTopsPages={context,performers:0,studios:0};
+    paintCatalogFilter({
+      tiers:{key:String(catalogState.barsRequestSeq),performers:topsEarly.performers.map(tierPerformer),studios:topsEarly.studios.map(tierStudio)},
+      tiersPending:false,
+      views:catalogState.catalogViews(),state:filterState.state||'',
+    });
+  }).catch(()=>{});
   let bars;
-  try{bars=await getBarsData(context)}catch(error){releaseBarsPending(requestSeq,error);throw error}
+  try{bars=await Promise.all([facetsPromise,topsPromise])}catch(error){releaseBarsPending(requestSeq,error);throw error}
   const [facetData,tops]=bars;
   if(requestSeq!==catalogState.barsRequestSeq){releaseBarsPending(requestSeq);return}
   /* 口径和数据都和上一次一样时，画出来的是同一串 HTML。照样赋一次 innerHTML 只换来
@@ -695,6 +712,8 @@ catalogState.gridActions = {
 };
 catalogState.topsQueryParams = (context,page=0)=>{
   const params=new URLSearchParams({n:'60',seed:state.seed||''});
+  const activeLib=currentLibraryId();
+  if(activeLib)params.set('library',activeLib);
   if(page)params.set('page',String(page));
   if(javActive())params.set('jav','1');
   if(context.type==='home'&&state.state)params.set('state',state.state);

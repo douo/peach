@@ -68,6 +68,16 @@ export function SidebarFoot({ chrome }: { chrome: SidebarChrome }) {
     // 换主题走整页的视图过渡：新状态那一帧里明暗键也得已经换好，订阅那一头同步画完。
     void transitionTheme(button, () => chrome.setTheme(mode));
   };
+  const authProtected = typeof document !== 'undefined'
+    && (document.documentElement.dataset.authMode === 'password'
+      || document.documentElement.dataset.authMode === 'legacy');
+  const [loggingOut, setLoggingOut] = useState(false);
+  const handleLogout = () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    void fetch('/logout', { method: 'POST', credentials: 'same-origin' })
+      .finally(() => { window.location.assign('/login'); });
+  };
   return createPortal(<>
     <div data-theme-toggle={dark ? 'dark' : 'light'} role="group" aria-label={t('shell:themeToggle.group')}>
       <span data-theme-thumb="" aria-hidden="true" />
@@ -84,6 +94,26 @@ export function SidebarFoot({ chrome }: { chrome: SidebarChrome }) {
         <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ri-palette-line" /></svg>
         <span data-glow-mark="" aria-hidden="true"><span data-glow-dot="glow" /><span data-glow-dot="accent" /></span>
       </AriaButton>
+      {authProtected ? (
+        <button
+          type="button"
+          className="ib"
+          id="logoutBtn"
+          data-logout-btn=""
+          // i18n-exempt: NAS 单机中文退出登录按钮
+          title="退出登录"
+          // i18n-exempt: NAS 单机中文退出登录按钮
+          aria-label="退出登录"
+          disabled={loggingOut}
+          onClick={handleLogout}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+            <polyline points="16 17 21 12 16 7" />
+            <line x1="21" y1="12" x2="9" y2="12" />
+          </svg>
+        </button>
+      ) : null}
     </div>
   </>, chrome.foot);
 }

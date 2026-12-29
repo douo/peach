@@ -122,6 +122,9 @@ def _automatic_updates(state, _contract, _config) -> list[Issue]:
 
 
 def _amane_bridge(state, contract, _config) -> list[Issue]:
+    from . import nas_mode
+    if nas_mode.local_only_ui():
+        return []
     tools_root = getattr(contract, "tools_root", None)
     if tools_root is None:
         return []
@@ -174,6 +177,9 @@ def _media_mounts(state, _contract, _config) -> list[Issue]:
 
 
 def _source_auth(_state, contract, _config) -> list[Issue]:
+    from . import nas_mode
+    if nas_mode.local_only_ui():
+        return []
     root = getattr(contract, "follow_secrets_root", None)
     if root is None:
         return []

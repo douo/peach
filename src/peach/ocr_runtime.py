@@ -14,6 +14,8 @@ RUNTIME = PROJECT_ROOT / 'resources/ocr/environment'
 
 
 def python(tools_root: Path) -> Path:
+    if os.environ.get('PEACH_OCR_DISABLED', '').strip().lower() in {'1', 'true', 'yes'}:
+        raise RuntimeError('OCR disabled by PEACH_OCR_DISABLED')
     explicit = os.environ.get('PEACH_OCR_PYTHON', '').strip()
     if explicit:
         executable = Path(explicit)

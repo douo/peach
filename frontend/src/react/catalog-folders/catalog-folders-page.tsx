@@ -11,6 +11,7 @@ import { IconButton } from '@/components/base/buttons/icon-button';
 import { SearchField } from '@/components/base/search-field/search-field';
 import { Checkbox } from '@/components/base/checkbox/checkbox';
 import { isCatalogPath } from '@peach/legacy/core';
+import { currentLibraryId } from '../../core/library-scope';
 import { errorMessage } from '../../api';
 import { ModalFrame, ModalHeader } from '../components/modal-frame';
 import { Note } from '../components/note';
@@ -63,10 +64,14 @@ export function CatalogFolders({ treeTarget, headerTarget, enabled = true }: {
   const actions = useContext(ShellActionsContext);
   const params = new URLSearchParams(address.search);
   const active = enabled && (params.get('browse') === 'folders' || !!params.get('folder'));
-  const scope: FolderScope = { loc: params.get('loc') ?? '', library: params.get('library') ?? '' };
+  const scope: FolderScope = { loc: params.get('loc') ?? '', library: params.get('library') || currentLibraryId() };
   useFolderStickyOffset(active, treeTarget);
   const key = params.get('folder') || '';
   const query = useQuery({ ...folderQuery(scope, key), enabled: active });
+  // 当切换进入单一独立媒体库的文件夹模式且仅有一个根目录时，自动展开该库根目录子项减少一次多余点击
+  const autoRootId = !key && query.data?.roots?.length === 1 ? query.data.roots[0]!.id : '';
+  const autoRootQuery = useQuery({ ...folderQuery(scope, autoRootId), enabled: active && !!autoRootId });
+  const visibleChildren = key ? (query.data?.children || []) : (autoRootId ? (autoRootQuery.data?.children || query.data?.children || []) : (query.data?.children || []));
   const [drawer, setDrawer] = useState(false);
   const [editing, setEditing] = useState(false);
   const treeHost = treeTarget ?? document.getElementById('catalogFoldersTree');
@@ -111,7 +116,7 @@ export function CatalogFolders({ treeTarget, headerTarget, enabled = true }: {
         <span className="text-caption-1-regular text-text-tertiary">{data.rule ? `${PURPOSES[data.rule.purpose]}${data.rule.name ? ` · ${data.rule.name}` : ''}` : t('catalog:folderRule.purposeCategory')}</span>
       </div> : null}
       {query.isPending ? <div data-skeleton="" aria-busy="true" aria-label={t('catalog:catalogFolders.loading')} className="folder-children">{Array.from({ length: 6 }, (_, i) => <span key={i} className="skeleton-sheen h-8 w-28 rounded-lg" />)}</div> : null}
-      {data?.children.length ? <FolderChildren key={key} nodes={data.children} go={go} /> : null}
+      {visibleChildren.length ? <FolderChildren key={key || autoRootId} nodes={visibleChildren} go={go} /> : null}
     </div>, headerHost)}
     <ModalFrame isOpen={drawer} onOpenChange={setDrawer} width="form" label={t('catalog:catalogFolders.tree')} fitVisualViewport>
       <ModalHeader title={t('catalog:catalogFolders.treeTitle')} closeLabel={t('catalog:catalogFolders.closeTree')} onClose={() => setDrawer(false)} />

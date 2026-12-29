@@ -120,17 +120,106 @@ def _nfo_root(raw: bytes):
         return ET.fromstring(sanitized)
 
 
-def read_nfo(path: Path):
-    """保留完整原文；拒绝 DTD，并限制 XML 的输入体积。"""
+def _int_or_none(value: str) -> int | None:
+    text = (value or '').strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _float_or_none(value: str) -> float | None:
+    text = (value or '').strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _read_xml_root(path: Path):
     with path.open('rb') as handle:
         raw = handle.read(1024 * 1024 + 1)
     from .processing_traffic import record_media_read
     record_media_read(path, len(raw))
-    # XML 的 UTF-16/32 编码包含零字节；声明检查同样覆盖这些编码。
     declarations = raw.replace(b'\x00', b'').upper()
     if len(raw) > 1024 * 1024 or b'<!DOCTYPE' in declarations or b'<!ENTITY' in declarations:
         raise UserValueError('errors.libraryNfo.tooLargeOrEntities')
-    root = _nfo_root(raw)
+    return _nfo_root(raw), raw
+
+
+def read_tvshow_nfo(path: Path) -> dict | None:
+    """读取 Kodi/Jellyfin/TMM 的 tvshow.nfo，返回剧集标题、原名、简介、年份、厂牌与命名季表。"""
+    try:
+        root, _raw = _read_xml_root(path)
+    except (OSError, ValueError, ET.ParseError):
+        return None
+    if root.tag != 'tvshow':
+        return None
+    def text(*keys):
+        return next(((root.findtext(key) or '').strip() for key in keys
+                     if (root.findtext(key) or '').strip()), '')
+    named_seasons: dict[int, str] = {}
+    for node in root.findall('namedseason'):
+        number = _int_or_none(node.get('number', ''))
+        label = (node.text or '').strip()
+        if number is not None and label:
+            named_seasons[number] = label
+    genres = list(dict.fromkeys(node.text.strip() for key in ('genre', 'tag')
+                  for node in root.findall(key) if node.text and node.text.strip()))
+    return {
+        'title': text('title', 'localtitle', 'showtitle'),
+        'original_title': text('originaltitle'),
+        'sort_title': text('sorttitle'),
+        'plot': text('plot', 'outline'),
+        'year': _int_or_none(text('year')),
+        'premiered': text('premiered', 'aired'),
+        'studio': text('studio'),
+        'genres': genres,
+        'named_seasons': named_seasons,
+        'local_art': text('art/poster', 'thumb[@aspect="poster"]', 'thumb'),
+    }
+
+
+def read_season_nfo(path: Path) -> dict | None:
+    """读取 season.nfo（季编号、季标题与简介）。"""
+    try:
+        root, _raw = _read_xml_root(path)
+    except (OSError, ValueError, ET.ParseError):
+        return None
+    if root.tag != 'season':
+        return None
+    def text(*keys):
+        return next(((root.findtext(key) or '').strip() for key in keys
+                     if (root.findtext(key) or '').strip()), '')
+    return {
+        'season': _int_or_none(text('seasonnumber', 'season')),
+        'title': text('title', 'name'),
+        'plot': text('plot', 'outline'),
+    }
+
+
+def find_tvshow_nfo(video: Path, max_depth: int = 3) -> tuple[Path | None, dict | None]:
+    """从视频所在目录向上最多查找 max_depth 层 tvshow.nfo。"""
+    current = video.parent
+    for _ in range(max_depth + 1):
+        candidate = current / 'tvshow.nfo'
+        if candidate.is_file():
+            parsed = read_tvshow_nfo(candidate)
+            if parsed is not None:
+                return candidate, parsed
+        if current.parent == current:
+            break
+        current = current.parent
+    return None, None
+
+
+def read_nfo(path: Path):
+    """保留完整原文；拒绝 DTD，并限制 XML 的输入体积。"""
+    root, raw = _read_xml_root(path)
     if root.tag not in {'movie', 'episodedetails', 'musicvideo'}:
         raise UserValueError('errors.libraryNfo.notVideo')
     def text(*keys):
@@ -151,6 +240,10 @@ def read_nfo(path: Path):
     payload = dict(id=next(iter(codes), ''), title=text('title', 'localtitle', 'name'),
         original_title=text('originaltitle'), maker=text('studio'),
         series=text('set/name', 'set', 'showtitle'),
+        showtitle=text('showtitle'),
+        season=_int_or_none(text('season')),
+        episode=_float_or_none(text('episode')),
+        plot=text('plot', 'outline'),
         release_date=text('premiered', 'releasedate', 'aired'),
         director=text('director'), runtime=text('runtime'),
         actresses=[{'japanese_name': (node.findtext('name') or '').strip()}
@@ -161,11 +254,23 @@ def read_nfo(path: Path):
 
 
 def local_art(video: Path, payload: dict):
-    """仅读取影片所在目录内的本地图片，远端引用保留在原文。"""
+    """仅读取影片所在目录内的本地图片，远端引用保留在原文；兼容只读投影视图的同目录软链。"""
     value = payload.get('local_art', '')
     if not value or '://' in value:
         return None
-    path = (video.parent / value).resolve()
-    if path.is_relative_to(video.parent.resolve()) and path.is_file():
-        return path
+    logical = Path(os.path.abspath(video.parent / value))
+    logical_parent = Path(os.path.abspath(video.parent))
+    if not logical.is_relative_to(logical_parent):
+        return None
+    resolved = (video.parent / value).resolve()
+    if not resolved.is_file():
+        return None
+    if resolved.is_relative_to(video.parent.resolve()):
+        return resolved
+    try:
+        video_real_parent = video.resolve().parent
+    except OSError:
+        video_real_parent = None
+    if video_real_parent is not None and resolved.is_relative_to(video_real_parent):
+        return resolved
     return None

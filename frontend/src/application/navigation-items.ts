@@ -1,5 +1,6 @@
 /** 应用导航的完整词表；默认可见顺序由 sidebar 的持久偏好决定。名称取当前界面语言的译文（`resources/locales/<语言>/navigation.json`）。 */
 import { t } from '../i18n';
+import { isLocalOnlyUi } from '../core/local-only-ui';
 
 export type SidebarKey = '' | 'performers' | 'studios' | 'series' | 'agencies' | 'tags' | 'jav' | 'flagged' | 'playlists'
   | 'ai' | 'follow' | 'immerse' | 'manage' | 'stats' | 'taste' | 'review' | 'data-cleanup' | 'trash'
@@ -41,9 +42,13 @@ export function normalizeManageOrder(raw: unknown): ManagementKey[] {
   const entries = Array.isArray(raw) ? raw : [];
   return [...new Set([...entries.filter((key): key is ManagementKey => MANAGE_MENU_SECTIONS.includes(key)), ...MANAGE_MENU_SECTIONS])];
 }
-export const getManageMenuSections = (configurable: boolean, order?: unknown): readonly NavigationItem<ManagementKey>[] =>
-  normalizeManageOrder(order).flatMap(key => key === 'configuration' && !configurable ? []
-    : MANAGE_SECTIONS.filter(([entry]) => entry === key));
+export const getManageMenuSections = (configurable: boolean, order?: unknown): readonly NavigationItem<ManagementKey>[] => {
+  const localOnly = isLocalOnlyUi();
+  return normalizeManageOrder(order).flatMap(key =>
+    (key === 'configuration' && !configurable) || (localOnly && key === 'follow') ? []
+      : MANAGE_SECTIONS.filter(([entry]) => entry === key),
+  );
+};
 
 export const OPTIONAL_SIDEBAR_ITEMS: readonly NavigationItem<SidebarKey>[] = MANAGE_SECTIONS
   .flatMap(([key, label, glyph]): NavigationItem<SidebarKey>[] => key === 'configuration' ? []

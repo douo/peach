@@ -88,8 +88,11 @@ class OnnxLoadError(RuntimeError):
 
 
 def read_onnx_network(path: Path):
-    import cv2
-    import numpy as np
+    try:
+        import cv2
+        import numpy as np
+    except ImportError as error:
+        raise WatermarkModelUnavailable("errors.avatarWatermark.modelMissing", {"path": str(path)}) from error
 
     # Python 可读取含中文的 Windows 路径；OpenCV 只接收模型内容。
     try:
@@ -163,7 +166,10 @@ class MarkDetector:
 
     def __init__(self, model: Path | None = None, *, allow_download: bool = True,
                  min_score: float = MIN_SCORE) -> None:
-        import cv2
+        try:
+            import cv2
+        except ImportError as error:
+            raise WatermarkModelUnavailable("errors.avatarWatermark.modelMissing", {"path": str(model or MODEL_PATH)}) from error
 
         self.model_path = ensure_model(model, allow_download=allow_download)
         self.min_score = float(min_score)
@@ -177,8 +183,11 @@ class MarkDetector:
 
     def detect(self, image) -> tuple[Mark, ...]:
         """图上所有够分的文字框，坐标按原图。这一步不问位置，筛位置是 `on_edge`。"""
-        import cv2
-        import numpy as np
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            return ()
 
         height, width = image.shape[:2]
         # DB 对非方形输入会按各边独立缩放，长短边比例一大文字就被压扁。先补成方的。
@@ -327,8 +336,11 @@ def stroke_mask(image, marks: tuple[Mark, ...] | list[Mark]):
     水印字在框内是「一片里最亮或最暗的那些像素」，所以按框内自己的 Otsu 阈值二值化，
     再按哪一侧离框内均值更远选极性，最后膨胀几个像素盖住抗锯齿的边。
     """
-    import cv2
-    import numpy as np
+    try:
+        import cv2
+        import numpy as np
+    except ImportError as error:
+        raise WatermarkModelUnavailable("errors.avatarWatermark.modelMissing", {"path": str(MODEL_PATH)}) from error
 
     height, width = image.shape[:2]
     mask = np.zeros((height, width), np.uint8)
@@ -354,7 +366,11 @@ def stroke_mask(image, marks: tuple[Mark, ...] | list[Mark]):
 def scrub(image, marks: tuple[Mark, ...] | list[Mark],
           face: tuple[int, int, int, int] | None = None):
     """去掉这些水印，返回处理后的图和一份说明做了什么的报告。"""
-    import cv2
+    try:
+        import cv2
+    except ImportError:
+        height, width = getattr(image, "shape", (0, 0))[:2]
+        return image, {"marks": len(marks), "crop": None, "inpainted": 0, "px": [width, height]}
 
     height, width = image.shape[:2]
     report: dict = {"marks": len(marks), "crop": None, "inpainted": 0,

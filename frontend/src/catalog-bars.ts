@@ -39,20 +39,27 @@ export async function loadTops(params: string | URLSearchParams): Promise<TopsDa
   return await api(`/api/tops?${wide}`) as TopsData;
 }
 
-/** 两份一起取，各自命中各自的缓存；壳等两份都到了再一次画完。 */
+/** 单独拉取筛选项，避免慢查询拖住快速返回的顶部头像条。 */
+export function fetchFacets(scope: string): Promise<FacetsData> {
+  return queryClient.fetchQuery({
+    queryKey: facetsKey(scope),
+    queryFn: () => api(`/api/facets${scope ? `?${scope}` : ''}`) as Promise<FacetsData>,
+    staleTime: BARS_STALE_MS,
+  });
+}
+
+/** 单独拉取顶部艺人/厂牌条（通常 <200ms），到即刻渲染。 */
+export function fetchTops(topsParams: string, scope: string): Promise<TopsData> {
+  return queryClient.fetchQuery({
+    queryKey: topsKey(topsParams, scope),
+    queryFn: () => loadTops(topsParams),
+    staleTime: BARS_STALE_MS,
+  });
+}
+
+/** 两份一起取，各自命中各自的缓存。 */
 export function fetchBars(scope: string, topsParams: string): Promise<[FacetsData, TopsData]> {
-  return Promise.all([
-    queryClient.fetchQuery({
-      queryKey: facetsKey(scope),
-      queryFn: () => api(`/api/facets${scope ? `?${scope}` : ''}`) as Promise<FacetsData>,
-      staleTime: BARS_STALE_MS,
-    }),
-    queryClient.fetchQuery({
-      queryKey: topsKey(topsParams, scope),
-      queryFn: () => loadTops(topsParams),
-      staleTime: BARS_STALE_MS,
-    }),
-  ]);
+  return Promise.all([fetchFacets(scope), fetchTops(topsParams, scope)]);
 }
 
 /** 顶部一排的下一页。两排各记各的页号，翻到同一页时参数串相同，共用一次请求。 */

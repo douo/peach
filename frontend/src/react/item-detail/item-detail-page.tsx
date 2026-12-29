@@ -66,6 +66,12 @@ import {
   type ItemDetailHelpers, type ItemDetailProps, type MediaGate, type PlaylistPayload,
 } from './item-detail';
 import { ItemCoverCrop, ItemEditButton, applySavedItem } from './item-edit';
+import {
+  AnimeEpisodesPanel, animeEpisodesKey, fetchAnimeEpisodes,
+  readAnimeAutoplay, writeAnimeAutoplay, type AnimeEpisodesPayload,
+} from './anime-episodes-panel';
+import { isLocalOnlyUi } from '../../core/local-only-ui';
+import { esc } from '@peach/legacy/core';
 import { t } from '../../i18n';
 import { ActionSpinner } from '../components/action-spinner';
 import { Tooltip, TooltipTrigger } from '@/components/base/tooltip/tooltip';
@@ -119,9 +125,43 @@ export function ItemDetailPage(props: ItemDetailProps) {
   return <Detail key={result.data.id} {...props} item={withPartLabel(result.data, queue)} queue={queue} />;
 }
 
+function useIsMobileDetail(): boolean {
+  const query = '(max-width: 1080px)';
+  const [mobile, setMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(query).matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia(query);
+    const update = () => setMobile(mql.matches);
+    update();
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', update);
+      return () => mql.removeEventListener('change', update);
+    }
+    mql.addListener?.(update);
+    return () => mql.removeListener?.(update);
+  }, []);
+  return mobile;
+}
+
 function Detail(props: ItemDetailProps & { item: DetailItem; queue: DetailQueue | null }) {
   const { item, queue, actions, helpers } = props;
   const write = useDetailWrite(item, actions);
+  const isMobileDetail = useIsMobileDetail();
+  const [animeAutoplay, setAnimeAutoplay] = useState<boolean>(() => readAnimeAutoplay());
+  const animeQuery = useQuery({
+    queryKey: animeEpisodesKey(item.id),
+    queryFn: ({ signal }) => fetchAnimeEpisodes(item.id, signal),
+    enabled: (item.medium || 'video') === 'video' && item.location !== 'online',
+    staleTime: 60_000,
+  });
+  const toggleAnimeAutoplay = (enabled: boolean) => {
+    setAnimeAutoplay(enabled);
+    writeAnimeAutoplay(enabled);
+  };
 
   /* 画出来的是哪一条只报一次：写完换进来的是同一条的新对象，不能因此重推地址、重画顶栏。 */
   const presented = useRef(item);
@@ -133,23 +173,39 @@ function Detail(props: ItemDetailProps & { item: DetailItem; queue: DetailQueue 
   }, []);
 
   const gate = isPlayerGuidePreview() ? '' : mediaGate(item, helpers.sourceOffline(String(item.root_id || item.location || '')));
-  /* 播完按「播完之后」接：下一卷、队列下一条，或同一条从头再播。 */
+  /* 播完按「播完之后」接：下一卷、队列下一条、番剧下一集，或同一条从头再播。 */
   const continueQueue = (video: HTMLVideoElement | null) => {
-    const next = queueNext(queue, item.id, appSettingsStore().value.afterPlayback);
-    if (!next || !queue) return;
-    if (next.id === item.id) {
-      if (video) { video.currentTime = 0; void video.play()?.catch(() => {}) }
+    const mode = appSettingsStore().value.afterPlayback;
+    const next = queueNext(queue, item.id, mode);
+    if (next && queue) {
+      if (next.id === item.id) {
+        if (video) { video.currentTime = 0; void video.play()?.catch(() => {}) }
+        return;
+      }
+      actions.openQueueItem({ kind: queue.kind, seedId: queue.seedId, playlistId: queue.playlistId, filterId: queue.filterId, autoplay: true }, next.id);
       return;
     }
-    actions.openQueueItem({ kind: queue.kind, seedId: queue.seedId, playlistId: queue.playlistId, filterId: queue.filterId, autoplay: true }, next.id);
+    if (mode !== 'stop' && mode !== 'repeat-one' && animeAutoplay && animeQuery.data?.is_series && animeQuery.data.next_episode) {
+      actions.openItem?.(animeQuery.data.next_episode.asset_id, true);
+    }
   };
+  const animePanel = animeQuery.data?.is_series ? (
+    <AnimeEpisodesPanel
+      data={animeQuery.data}
+      autoplayNext={animeAutoplay}
+      onToggleAutoplay={toggleAnimeAutoplay}
+      onSelectEpisode={(assetId, autoplay) => actions.openItem?.(assetId, autoplay)}
+    />
+  ) : null;
   return (
     <>
       <div data-stage-grid="" data-with-queue={queue ? '' : undefined} data-item-detail="">
         <MediaFrame item={item} gate={gate} helpers={helpers} actions={actions}
           autoplay={props.queue?.autoplay} onEnded={continueQueue} />
-        <Side item={item} queue={queue} write={write} helpers={helpers} actions={actions} />
+        {animePanel && isMobileDetail ? <div data-anime-mobile-slot="">{animePanel}</div> : null}
+        <Side item={item} queue={queue} write={write} helpers={helpers} actions={actions} animeData={animeQuery.data} />
       </div>
+      {animePanel && !isMobileDetail ? <div data-anime-desktop-slot="">{animePanel}</div> : null}
       <DetailContinuation queueCards={queue?.kind === 'parts' || queue?.kind === 'editions' ? queue.items.length : undefined}
         queue={queue ? <Queue queue={queue} itemId={item.id} helpers={helpers} actions={actions} /> : null}>
         {props.relatedLimit > 0 && (!queue || queue.kind === 'parts' || queue.kind === 'editions')
@@ -461,16 +517,23 @@ function usePlaylistReorder(queue: DetailQueue, itemId: number, actions: ItemDet
 
 /* ── 侧栏 ── */
 
-function Side({ item, queue, write, helpers, actions }: {
+function Side({ item, queue, write, helpers, actions, animeData }: {
   item: DetailItem; queue: DetailQueue | null; write: DetailWrite; helpers: ItemDetailHelpers; actions: ItemDetailActions;
+  animeData?: AnimeEpisodesPayload;
 }) {
   const online = item.location === 'online';
   const busy = write.busyAttrs;
   const [reasonOpen, setReasonOpen] = useState(false);
+  const currentLibLabel = (() => {
+    try { return typeof sessionStorage !== 'undefined' ? (sessionStorage.getItem('peach.library-label') || '') : ''; }
+    catch { return ''; }
+  })();
+  const hideClimax = Boolean(animeData?.is_series) || /动画|动漫|影视|anime|movie/i.test(currentLibLabel);
   return (
     <div data-stage-side="" data-item-side="">
       <div data-stage-side-content="">
         <ItemTitle item={item} queue={queue} helpers={helpers} actions={actions} onStatus={write.setSourceState}
+          animeData={animeData}
           deleteAction={<button type="button" data-item-delete="" data-kind="dispose" data-fb="dispose"
             aria-label={t(item.disposal === 'trash' ? 'catalog:mediaActions.restore' : 'catalog:shared.moveToTrash')}
             title={t(item.disposal === 'trash' ? 'catalog:mediaActions.restore' : 'catalog:shared.moveToTrash')}
@@ -525,38 +588,54 @@ function Side({ item, queue, write, helpers, actions }: {
           </TooltipTrigger>
         </div>
         <Preference item={item} open={reasonOpen} write={write} />
-        <button type="button" data-kind="o" {...busy('o')} onClick={() => write.feedback('o')}>
-          <Glyph name="sperm" /><span>{t('catalog:immerse.logClimax')}</span><b className="mono" id="oCount">{item.o_count || 0}</b>
-        </button>
+        {!hideClimax ? (
+          <button type="button" data-kind="o" {...busy('o')} onClick={() => write.feedback('o')}>
+            <Glyph name="sperm" /><span>{t('catalog:immerse.logClimax')}</span><b className="mono" id="oCount">{item.o_count || 0}</b>
+          </button>
+        ) : null}
       </div>
     </div>
   );
 }
 
-function ItemTitle({ item, queue, helpers, actions, onStatus, deleteAction }: {
+function ItemTitle({ item, queue, helpers, actions, onStatus, deleteAction, animeData }: {
   item: DetailItem; queue: DetailQueue | null; helpers: ItemDetailHelpers; actions: ItemDetailActions;
   onStatus(text: string): void;
   deleteAction: ReactNode;
+  animeData?: AnimeEpisodesPayload;
 }) {
-  const html = helpers.badgeHtml(item.location || '', item.cost || '', 'srcbig') + helpers.titleHtml(item) + partLabelHtml(item, queue);
+  const currentAnimeEp = animeData?.is_series
+    ? (animeData.seasons || []).flatMap(s => s.episodes).find(ep => ep.current)
+    : undefined;
+  const cleanAnimeHeadline = currentAnimeEp && animeData?.series_title
+    ? `${animeData.series_title} · ${currentAnimeEp.season_number > 0 ? `S${String(currentAnimeEp.season_number).padStart(2, '0')}${currentAnimeEp.label}` : currentAnimeEp.label}${currentAnimeEp.title && currentAnimeEp.title !== currentAnimeEp.label ? ` ${currentAnimeEp.title}` : ''}`
+    : '';
+  const html = cleanAnimeHeadline
+    ? helpers.badgeHtml(item.location || '', item.cost || '', 'srcbig') + esc(cleanAnimeHeadline)
+    : helpers.badgeHtml(item.location || '', item.cost || '', 'srcbig') + helpers.titleHtml(item) + partLabelHtml(item, queue);
   return (
-    <DetailTitle textKey={String(item.title || item.name || '')} html={html} tools={
-        <>
-          {item.has_cover && (item.cover_key || item.code) ? (
-            <span data-cover-crop-host="">
-              <ItemCoverCrop item={item} />
-            </span>
-          ) : null}
-          {item.location === 'online' ? null : <SourceTools id={item.id} code={item.code || ''} actions={actions} onStatus={onStatus} />}
-          {!item.disposal && (item.medium || 'video') === 'video' ? <LibraryAIPanel key={item.id} id={item.id} code={item.code}
-            cover={coverUrl(item, 2)} onSaved={() => { void queryClient.invalidateQueries({ queryKey: itemKey(item.id) }); }} /> : null}
-          <ItemEditButton item={item} helpers={helpers} onSaved={(saved) => {
-            applySavedItem(saved);
-            actions.toast(t('catalog:itemEdit.saved'));
-          }} />
-          {deleteAction}
-        </>
-    } />
+    <>
+      <DetailTitle textKey={String(cleanAnimeHeadline || item.title || item.name || '')} html={html} tools={
+          <>
+            {item.has_cover && (item.cover_key || item.code) ? (
+              <span data-cover-crop-host="">
+                <ItemCoverCrop item={item} />
+              </span>
+            ) : null}
+            {item.location === 'online' ? null : <SourceTools id={item.id} code={item.code || ''} actions={actions} onStatus={onStatus} />}
+            {!isLocalOnlyUi() && !item.disposal && (item.medium || 'video') === 'video' ? <LibraryAIPanel key={item.id} id={item.id} code={item.code}
+              cover={coverUrl(item, 2)} onSaved={() => { void queryClient.invalidateQueries({ queryKey: itemKey(item.id) }); }} /> : null}
+            <ItemEditButton item={item} helpers={helpers} onSaved={(saved) => {
+              applySavedItem(saved);
+              actions.toast(t('catalog:itemEdit.saved'));
+            }} />
+            {deleteAction}
+          </>
+      } />
+      {cleanAnimeHeadline && item.name ? (
+        <div data-anime-raw-filename="" title={item.name}>{item.name}</div>
+      ) : null}
+    </>
   );
 }
 

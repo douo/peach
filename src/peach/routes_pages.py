@@ -336,8 +336,18 @@ def index(request: Request, args: dict[str, str] = Depends(require_page_auth)):
         return PlainTextResponse("Peach page missing", status_code=500)
     shape = getattr(request.state, "entity_shape", None)
     editor = "edit" in request.query_params and _copy_editor_available() and loopback_client(request)
+    from . import access, nas_mode
     from .client_updates import runtime_identity
     html = settings.page_path.read_text(encoding="utf-8")
+    local_ui = nas_mode.local_only_ui()
+    auth_mode = access.load(settings.access_path)["mode"]
+    html_attrs = []
+    if local_ui:
+        html_attrs.append('data-local-only-ui="1"')
+    if auth_mode in {"password", "legacy"}:
+        html_attrs.append(f'data-auth-mode="{auth_mode}"')
+    if html_attrs:
+        html = html.replace('<html ', f'<html {" ".join(html_attrs)} ', 1)
     from .web_tutorial import q_tutorial_progress
     try:
         # 启动迁移期间不读账本：页面壳照给，教程入口按未完成显示。
@@ -346,7 +356,10 @@ def index(request: Request, args: dict[str, str] = Depends(require_page_auth)):
     except sqlite3.Error:
         # 账本不可读时仍可进入配置；教程客户端保留“未取得状态”的提示与重试入口。
         pass
-    entries = {'peach-client-runtime': runtime_identity()}
+    runtime = dict(runtime_identity())
+    if local_ui:
+        runtime["local_only_ui"] = True
+    entries = {'peach-client-runtime': runtime}
     if shape is not None:
         entries['peach-entity-shape'] = shape
     for name, entry in entries.items():

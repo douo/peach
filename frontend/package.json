@@ -7,7 +7,8 @@
   },
   "allowScripts": {
     "@sentry/cli": false,
-    "fsevents": false
+    "fsevents": false,
+    "lfa-ponyfill": false
   },
   "scripts": {
     "dev": "vite build --watch",
@@ -36,6 +37,7 @@
     "diff": "9.0.0",
     "driver.js": "1.14.0",
     "i18next": "27.2.11",
+    "jassub": "^2.5.41",
     "motion": "15.0.1",
     "react": "19.3.1",
     "react-aria": "3.54.0",

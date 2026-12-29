@@ -1546,7 +1546,7 @@ def q_related(contract: WebContract, aid, limit=24):
 
     with contract.read_connection() as c:
         source_row = c.execute(
-            "SELECT id,code,name,duration,release_date FROM asset WHERE id=?", (aid,),
+            "SELECT id,code,name,duration,release_date,path,location FROM asset WHERE id=?", (aid,),
         ).fetchone()
         if not source_row:
             return {"items": []}
@@ -1557,6 +1557,16 @@ def q_related(contract: WebContract, aid, limit=24):
         ))
         if not source_entities:
             return {"items": []}
+        # 若源视频属于已配置的独立媒体库，将「接着看」收敛在同库内
+        lib_clause = ""
+        lib_params: list[object] = []
+        config = settings_file.active()
+        for lib in media_libraries.libraries(config):
+            clause, lparams = media_libraries.predicate(config, lib["id"])
+            if c.execute(f"SELECT 1 FROM asset a WHERE a.id=? AND ({clause})", (aid, *lparams)).fetchone():
+                lib_clause = f" AND ({clause})"
+                lib_params = list(lparams)
+                break
         COLS = ("id,location,path,name,catalog_title,original_title,creator,studio,code,size,duration,width,height,"
                 "ctx_orient,snapshot_path,play_count,leave_ratio,feedback,disposal,o_count")
         source_entity_ids = [row[0] for row in source_entities]
@@ -1568,9 +1578,10 @@ def q_related(contract: WebContract, aid, limit=24):
             "ON shared.asset_id=a.id WHERE a.medium='video' AND a.id<>? "
             "AND (a.feedback IS NULL OR a.feedback<>'dislike') AND a.disposal IS NULL "
             "AND NOT peach_is_local_extra(a.name,a.path) "
+            f"{lib_clause} "
             f"AND shared.entity_id IN ({source_marks}) GROUP BY a.id "
             "ORDER BY count(DISTINCT shared.entity_id) DESC,a.id LIMIT 4000",
-            (aid, *source_entity_ids),
+            (aid, *lib_params, *source_entity_ids),
         )]
         candidate_rows = _one_card_per_release(
             contract, source_row['code'] or _filename_fc2_code(source_row['name']), candidate_rows)
@@ -1737,9 +1748,14 @@ def q_tops(contract: WebContract, n=28, jav=False, seed="", state="", page=0, fi
     state = state if state_predicate(state) else ""
     scope = PRESENT_ASSET_CLAUSE + (JAV_ASSET_CLAUSE if jav else "") + state_clause(state)
     folder_params = []
+    if filters and filters.get('library'):
+        lib_clause, lib_params = media_libraries.predicate(settings_file.active(), filters['library'])
+        scope += ' AND (' + lib_clause + ')'
+        folder_params.extend(lib_params)
     if filters and filters.get('folder'):
-        conditions, folder_params = catalog_filter(contract, filters)
+        conditions, f_params = catalog_filter(contract, filters)
         scope += ' AND ' + ' AND '.join(conditions)
+        folder_params.extend(f_params)
     tops_assets = "SELECT a.id FROM asset a WHERE a.medium='video' " + scope
     base = (
         "SELECT e.id,e.canonical_name,count(DISTINCT ae.asset_id) n,"

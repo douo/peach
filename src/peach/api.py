@@ -136,10 +136,14 @@ class ResponseHeadersMiddleware:
                     headers['Content-Security-Policy'] = "frame-ancestors 'self'"
                 if (message['status']==200 and kind=='text/html' and scope['method']=='GET'
                         and Request(scope).cookies.get('peach_media_policy')!='1'):
-                    headers['Clear-Site-Data']='"cache"'
+                    from . import nas_mode
+                    is_https = nas_mode.scope_is_https(scope)
+                    # Clear-Site-Data 仅受安全源（HTTPS）支持；纯 HTTP 局域网跳过该响应头避免控制台红错。
+                    if is_https:
+                        headers['Clear-Site-Data']='"cache"'
                     policy=Response()
                     policy.set_cookie('peach_media_policy','1',max_age=365*86400,httponly=True,
-                                      secure=scope['scheme']=='https',samesite='strict')
+                                      secure=is_https,samesite='strict')
                     headers.append('set-cookie',policy.headers['set-cookie'])
                 headers['Referrer-Policy'] = 'same-origin'
                 headers['X-Robots-Tag'] = routes_pages.ROBOTS_TAG
@@ -562,14 +566,20 @@ def _user_facing_response(request: Request, exc: UserFacingError):
 
 
 def _configure_upgrade_repairs(settings, contract, sync):
-    from . import settings_file
+    from . import nas_mode, settings_file
     from .upgrade_repairs import UpgradeRepairs
     config = settings_file.active()
-    enabled = (_writer(sync) and settings.configured and config.present
+    enabled = (not nas_mode.upgrade_repairs_disabled() and _writer(sync) and settings.configured and config.present
                and (config.directory('database') / 'ledger.db').resolve() == settings.db_path.resolve())
     if enabled:
         from .runtime_prepare import configured_ledger_writer
         enabled, _reason = configured_ledger_writer(config)
+    if _writer(sync) and settings.configured and settings.db_path.is_file():
+        try:
+            with contract.database.write_transaction(notify=False) as conn:
+                nas_mode.ensure_perf_indexes(conn)
+        except Exception:
+            pass
     service = UpgradeRepairs(contract, available=enabled, config=config)
     contract.upgrade_config, contract.upgrade_repairs = config, service
     return service

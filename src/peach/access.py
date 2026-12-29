@@ -331,5 +331,24 @@ class Sessions:
         self._update(revision, change, authoritative=False)
         return len(removed)
 
+    def revoke_key(self, revision: str, key: str) -> bool:
+        """按令牌摘要撤销单个当前会话（主动退出登录用）。"""
+        if not key:
+            return False
+        removed = False
+
+        def change(data, now):
+            nonlocal removed
+            row = data["sessions"].pop(key, None)
+            if row is None:
+                return False
+            removed = True
+            if row["legacy"]:
+                data["revoked"][key] = row["expires"]
+            return True
+
+        self._update(revision, change, authoritative=False)
+        return removed
+
     def reset(self, revision: str) -> None:
         self._update(revision, lambda data, now: data.update(_empty(revision)), authoritative=True)

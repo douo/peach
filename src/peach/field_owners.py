@@ -52,6 +52,14 @@ _IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_-]*")
 #: 用户的判断，自动写入者不得覆盖。
 PROTECTED_PREFIXES: tuple[str, ...] = ("user:", "review:")
 
+#: 外部迁移/精修脚本归属：仅可被 user:* / review:* 或自身覆盖，不被 scan:* / auto:* 冲掉。
+CURATED_SCRIPT_OWNERS: frozenset[str] = frozenset({"script:stash_import"})
+
+
+def is_curated(owner: str | None) -> bool:
+    """这个归属是否属于受保护的精修导入脚本（不被自动扫描覆盖，但用户可随时覆盖）。"""
+    return str(owner or "") in CURATED_SCRIPT_OWNERS
+
 #: 乐观并发：写入端点用这个请求体字段带上「我读到的 `mutation_revision`」。
 #: 用请求体而不是 `If-Match`，因为稳定 JSON 契约的派发只把 body 交给处理器
 #: （`web_router.dispatch_api_post`），请求头到不了那一层。
@@ -185,9 +193,13 @@ def _writable_sql(column: str, owner: str, require_empty: bool) -> str:
     extracted = f"json_extract(COALESCE(field_owners,'{{}}'),'$.\"{column}\"')"
     if is_protected(owner):
         condition = "1"
-    else:
+    elif is_curated(owner):
         condition = (f"({extracted} IS NULL OR NOT ("
                      f"{extracted} LIKE 'user:%' OR {extracted} LIKE 'review:%'))")
+    else:
+        curated_clauses = " OR ".join(f"{extracted} = '{item}'" for item in sorted(CURATED_SCRIPT_OWNERS))
+        condition = (f"({extracted} IS NULL OR NOT ("
+                     f"{extracted} LIKE 'user:%' OR {extracted} LIKE 'review:%' OR {curated_clauses}))")
     if require_empty:
         condition = f"({condition} AND trim(COALESCE({column},''))='')"
     return condition
@@ -244,6 +256,7 @@ def write_owned_fields(
     for index, name in enumerate(fields):
         blocked = [
             (not is_protected(owner) and is_protected(owner_of(row[0], name)))
+            or (not is_protected(owner) and not is_curated(owner) and is_curated(owner_of(row[0], name)))
             or (require_empty and bool(str(row[2][index] or "").strip()))
             for row in before.values()
         ]

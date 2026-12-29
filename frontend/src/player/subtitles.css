@@ -29,6 +29,10 @@
 /* 原生 TextTrack 保留时间轴与辅助技术语义，显示层按已选外观绘制。 */
 .video-js[data-peach-captions] video::cue{color:transparent;background:transparent;text-shadow:none}
 .video-js[data-peach-captions] video::-webkit-media-text-track-container{display:none}
+/* JASSUB 无损 ASS 渲染激活时隐藏重复的 WebVTT 文本覆盖层，画布叠在视频之上、控制条之下。 */
+.video-js[data-jassub-active] .vjs-peach-captions{display:none!important}
+.video-js[data-jassub-active] video::cue{color:transparent!important;background:transparent!important;text-shadow:none!important}
+.video-js canvas.JASSUB{position:absolute;pointer-events:none;z-index:1}
 .vjs-peach-captions{position:absolute;z-index:1;left:5%;right:5%;bottom:80px;display:flex;justify-content:center;pointer-events:none}
 .vjs-peach-caption-sample{display:flex;justify-content:center;align-items:safe center;min-height:3rem;max-height:min(24vh,9rem);overflow:auto;background:#364351;padding:4px}
 .vjs-peach-captions,.vjs-peach-caption-sample{

@@ -9,11 +9,20 @@ web 层——`repository`（数据层）取 `is_jav_code`，`taste_history` 取 
 """
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
 from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import PureWindowsPath
+
+_DEFAULT_SERIES_MARKERS = frozenset({"anime", "series", "tv", "bangumi", "episode", "episodes"})
+
+
+def _series_root_markers() -> frozenset[str]:
+    extra = os.environ.get("PEACH_ANIME_ROOT_MARKERS", "")
+    parts = {item.strip().casefold() for item in extra.split(",") if item.strip()}
+    return _DEFAULT_SERIES_MARKERS | parts if parts else _DEFAULT_SERIES_MARKERS
 
 #: 规则给出的几种取值（ADR-0162 的英文 id）。本模块是最底层纯规则、不依赖别的 Peach 模块，定义放在这里，
 #: `catalog_vocabulary` 从这里导入后对外提供，含义与用法见那边的说明。
@@ -24,8 +33,8 @@ FC2_MAIN_PART, FC2_BONUS_PREFIX = "main", "bonus-"
 
 
 VIDEO_EXTENSIONS = frozenset({
-    '.mp4', '.m4v', '.mkv', '.avi', '.wmv', '.mov', '.ts', '.flv', '.rmvb', '.mpg',
-    '.m2ts', '.strm', '.iso', '.webm',
+    '.mp4', '.m4v', '.mkv', '.avi', '.wmv', '.mov', '.ts', '.flv', '.rmvb', '.rm',
+    '.mpg', '.mpeg', '.m2ts', '.mts', '.vob', '.strm', '.iso', '.webm',
 })
 AUDIO_EXTENSIONS = frozenset({'.mp3', '.flac', '.wav', '.m4a', '.ogg', '.opus'})
 _EXTRA_SUFFIXES = {
@@ -51,7 +60,10 @@ def _extra_directory(directory: str, library_roots: tuple[str, ...], audio: bool
     # 先截掉所在的最长库根再认目录名：库根本身叫 `Shorts`、`Extras` 时，里面的正片不能整库判成附属媒体。
     parts = (parent.relative_to(max(containing, key=lambda root: len(root.parts))).parts
              if containing else parent.parts)
-    kinds = (_EXTRA_DIRECTORIES.get(part.casefold()) for part in reversed(parts))
+    in_anime_series = any(part.casefold() in _series_root_markers() for part in parts)
+    ignored = {'extra', 'extras', 'specials'} if in_anime_series else ()
+    kinds = (_EXTRA_DIRECTORIES.get(part.casefold()) for part in reversed(parts)
+             if part.casefold() not in ignored)
     return next((kind for kind in kinds if kind is not None and (kind == 'themeaudio') == audio), None)
 
 

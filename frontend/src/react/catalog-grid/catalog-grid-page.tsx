@@ -34,6 +34,8 @@ import { finiteWallFilters, wallHasCover } from '../video-wall/wall-layout';
 import { wallEmpty } from '../video-wall/wall-empty';
 import { EmptyStateView } from '../components/empty-state';
 import { LibraryCompletionPrompt, meteredPreviewIds, missingPreviewIds } from '../library-processing/library-completion';
+import { AnimeSeriesWall } from '../anime-series/anime-series-wall';
+import { currentLibraryId } from '../../core/library-scope';
 import { useCatalogView } from './catalog-view';
 import { queryClient } from '../query';
 import { CatalogListPage } from './catalog-list-page';
@@ -271,8 +273,20 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     );
   };
 
+  const activeLib = props.filters?.library || currentLibraryId();
+  const animeWallParam = typeof location !== 'undefined' && new URLSearchParams(location.search).get('anime_wall') === '1';
+  const showAnimeSeriesWall = !entity && !trash && !props.wall && !props.filters?.q && !props.filters?.folder
+    && props.filters?.browse !== 'folders' && (Boolean(activeLib) || animeWallParam);
+
   return (
     <div ref={body} data-media-body="" aria-busy={result.isFetching && !result.isFetchingNextPage}>
+      {showAnimeSeriesWall ? (
+        <AnimeSeriesWall
+          library={activeLib}
+          defaultExpanded={animeWallParam}
+          onOpenSeries={(assetId) => props.actions.open({ id: assetId, medium: 'video' } as MediaItem, body.current || document.body)}
+        />
+      ) : null}
       {props.filterBar ? <div className="mb-3">{props.filterBar}</div> : null}
       <LibraryCompletionPrompt assetIds={missing} meteredIds={metered} />
       {props.wall ? content() : <SkeletonContent pending={result.isPending} skeletonHtml={props.skeletonHtml}>

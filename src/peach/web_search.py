@@ -76,8 +76,13 @@ def _shuffled(pool: dict) -> dict:
 
 
 def _bundle(contract, library: str) -> dict:
+    from . import nas_mode
     items_args = {"sort": "rand", "limit": str(POOL), **({"library": library} if library else {})}
     items = _part("items", lambda: q_items(contract, items_args))
+    if nas_mode.local_only_ui():
+        empty_list = {"items": [], "total": 0, "has_more": False}
+        return {"items": items, "jav": empty_list, "follow": empty_list, "feeds": empty_list, "authors": empty_list,
+                "latest": {}, "words": _words((items or {}).get("items") or [], [])}
     jav = _part("jav", lambda: web_jav_discovery.q_jav_discoveries(
         contract, {"scope": "library", "limit": str(POOL)}))
     follow = _part("follow", lambda: web_follow.q_follow(

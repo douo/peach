@@ -20,6 +20,7 @@ import { confirmMeteredPreviews, startPreviews } from './metered-previews';
 import { busyProps } from '../settings/use-action';
 import { jobText } from '../../core/server-text';
 import { t } from '../../i18n';
+import { isLocalOnlyUi } from '../../core/local-only-ui';
 import { appSettingsStore } from '../../appearance/settings';
 
 /** 缺图判据与卡面一致；没开流量保护的影片可抽帧，有番号的影片可补发行封面。 */
@@ -55,7 +56,7 @@ export function LibraryCompletionPrompt({ assetIds, meteredIds = [], onComplete,
 }) {
   const settings = appSettingsStore();
   useSyncExternalStore(settings.subscribe, settings.version);
-  if (settings.value.completionPrompt === false || (!assetIds.length && !meteredIds.length)) return null;
+  if (isLocalOnlyUi() || settings.value.completionPrompt === false || (!assetIds.length && !meteredIds.length)) return null;
   return <Completion assetIds={assetIds} meteredIds={meteredIds} onComplete={onComplete} className={className} />;
 }
 

@@ -12,6 +12,7 @@ import { CLEANUP_TOOL_PATHS } from './cleanup-routes';
 import { CLEANUP_CRUMB_PAGES } from './cleanup-tools';
 import { REPAIR_CENTER_PATH } from './history/settings-route';
 import { MANAGE_MENU_SECTIONS, normalizeManageOrder } from './application/navigation-items';
+import { isLocalOnlyUi } from './core/local-only-ui';
 import { t } from './i18n';
 
 export type ManageEntry = readonly [key: string, label: string, glyph: string];
@@ -98,7 +99,8 @@ const CRUMB_SEPARATOR = '<svg viewBox="0 0 12 12" fill="none" aria-hidden="true"
 export function manageHeaderSkeletonHtml(props: ManageHeaderProps, hrefFor?: (key: string) => string): string {
   const view = manageHeaderView(props);
   if (!view) return '';
-  const menu = props.menu.map(([key, label, mark]) => {
+  const visibleMenu = isLocalOnlyUi() ? props.menu.filter(([key]) => key !== 'follow') : props.menu;
+  const menu = visibleMenu.map(([key, label, mark]) => {
     const on = key === view.pressed;
     const href = hrefFor?.(key);
     const tag = href ? 'a' : 'button';

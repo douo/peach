@@ -40,6 +40,17 @@ SOFTWARE_TRANSCODE_THREADS = max(2, (os.cpu_count() or 4) // 2)
 logger = logging.getLogger(__name__)
 
 
+def _env_bytes(name: str, default_mb: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default_mb * 1024 * 1024 if default_mb > 0 else 0
+    try:
+        mb = int(raw)
+    except ValueError:
+        return default_mb * 1024 * 1024 if default_mb > 0 else 0
+    return mb * 1024 * 1024 if mb > 0 else 0
+
+
 def _remember(cache: dict, key, value) -> None:
     """有界写入：满了丢最早的那一条。"""
     if key not in cache and len(cache) >= PROFILE_CACHE_LIMIT:
@@ -198,6 +209,14 @@ class TranscodeService:
             return False
         profile = self._profile_for(source, session, registry, stat)
         if suffix in REMUX_SUFFIXES:
+            remux_max = _env_bytes("PEACH_REMUX_MAX_MB")
+            if remux_max > 0:
+                try:
+                    file_stat = _source_stat(source, stat)
+                except OSError:
+                    file_stat = None
+                if file_stat is not None and file_stat.st_size > remux_max:
+                    return False
             return bool(profile and video_decodes(profile, decode))
         return bool(profile and profile.video_codec == "hevc" and video_decodes(profile, decode)
                     and not profile.decode_order_timestamps
@@ -369,7 +388,38 @@ class TranscodeService:
             for stale in self.cache_root.glob(f"{asset_id}-*.mp4"):
                 if stale != target:
                     stale.unlink(missing_ok=True)
+            self._evict_cache(keep=target)
             return target, True
+
+    def _evict_cache(self, *, keep: Path | None = None) -> None:
+        """按 PEACH_TRANSCODE_CACHE_MAX_MB 淘汰最久未命中的整片转码/换封装缓存，防止写爆系统盘。"""
+        limit = _env_bytes("PEACH_TRANSCODE_CACHE_MAX_MB")
+        if limit <= 0 or not self.cache_root.is_dir():
+            return
+        entries: list[tuple[float, int, Path]] = []
+        total = 0
+        for item in self.cache_root.glob("*.mp4"):
+            if not item.is_file():
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            total += st.st_size
+            entries.append((st.st_mtime, st.st_size, item))
+        if total <= limit:
+            return
+        target_bytes = int(limit * 0.8)
+        for _mtime, size, item in sorted(entries):
+            if keep is not None and item == keep:
+                continue
+            try:
+                item.unlink()
+            except OSError:
+                continue
+            total -= size
+            if total <= target_bytes:
+                break
 
     def _write_cache(self, attempts, temporary: Path, target: Path, *, session: str, registry, deadline: float):
         """依次尝试可用编码方案，只发布完整的 MP4，全部失败时保留最后一次诊断。"""
@@ -575,8 +625,9 @@ class TranscodeService:
             else ("-c:a", "aac", "-b:a", "160k")
         )
         codec = profile.video_codec if profile else ""
+        pix_fmt = profile.pixel_format if profile else ""
         for encoder in self.hardware.encoders(ffmpeg):
-            for attempt in encoder.attempts(codec, max_height):
+            for attempt in encoder.attempts(codec, max_height, pix_fmt=pix_fmt):
                 yield _TranscodeAttempt(
                     attempt.name, prefix + attempt.before_input + ("-i", input_url(source))
                     + mapping + attempt.output + fast_audio + finish,

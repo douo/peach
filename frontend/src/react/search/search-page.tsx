@@ -29,6 +29,7 @@ import {
   type MenuModel, type MenuSection, type SearchApi, type SearchOption, type SearchProps, type SuggestCard,
   type Recommendations, type SuggestGroup, type SuggestItem, type SuggestResponse, type SuggestTab,
 } from './search';
+import { isLocalOnlyUi } from '../../core/local-only-ui';
 import { t as tr } from '../../i18n';
 
 const AssistantIcon = spriteGlyph('bot-orb');
@@ -207,7 +208,7 @@ export function SearchPage(props: SearchProps) {
     </div>
   ) : null);
   const aiPath = (text: string) => '/ai' + (text.trim() ? '?' + new URLSearchParams({ ask: text.trim() }) : '');
-  const aiMount = document.getElementById('aiSearchAction');
+  const aiMount = isLocalOnlyUi() ? null : document.getElementById('aiSearchAction');
   return (
     <div ref={root} data-search-root="" data-search-recommendations={!s.query && s.recommendations.length ? '' : undefined} data-history-limit={limit}>
       {aiMount ? createPortal(
