@@ -1567,6 +1567,14 @@ def q_related(contract: WebContract, aid, limit=24):
                 lib_clause = f" AND ({clause})"
                 lib_params = list(lparams)
                 break
+        # 若当前视频属于番剧根目录锚点且配置了额外排除目录，避免把排除目录单集混入同库「接着看」
+        from peach import anime_series
+        src_parts = {p.casefold() for p in anime_series._path_parts(str(source_row["path"] or ""))[:-1]}
+        extra_excluded = anime_series._excluded_path_parts() - anime_series._DEFAULT_EXCLUDED_PATH_PARTS
+        if extra_excluded and any(m in src_parts for m in anime_series._series_markers()):
+            for excl in sorted(extra_excluded):
+                lib_clause += " AND lower(replace(COALESCE(a.path,''),'\\','/')) NOT LIKE ?"
+                lib_params.append(f"%/{excl}/%")
         COLS = ("id,location,path,name,catalog_title,original_title,creator,studio,code,size,duration,width,height,"
                 "ctx_orient,snapshot_path,play_count,leave_ratio,feedback,disposal,o_count")
         source_entity_ids = [row[0] for row in source_entities]

@@ -3,7 +3,7 @@
 同时支持：
 1. 标准 Kodi/Jellyfin/TMM 布局（父目录 `tvshow.nfo` + `season.nfo` + 集级 `<episodedetails>` NFO）；
 2. 常见字幕组/BDMV 多季目录命名（如 `Season 1..N`、`1..N`、`2nd Season` 等）及 `SPs/Extra/OVA/NCOP/Menu` 归入第 0 季；
-3. 支持通过环境变量 `PEACH_ANIME_ROOT_MARKERS`、`PEACH_ANIME_EXCLUDED_DIRS` 与 `PEACH_ANIME_ALIASES_FILE` 自定义目录锚点、排除目录与番剧别名。
+3. 支持通过环境变量 `PEACH_ANIME_ROOT_MARKERS`、`PEACH_ANIME_EXCLUDED_DIRS`、`PEACH_ANIME_SUBSEASONS_FILE` 与 `PEACH_ANIME_ALIASES_FILE` 自定义目录锚点、排除目录、子季规则与番剧别名。
 """
 from __future__ import annotations
 
@@ -216,6 +216,24 @@ def _extract_episode_from_name(stem: str) -> tuple[int | None, float | None, str
     return None, None, ""
 
 
+def _load_named_subseason_rules() -> tuple[tuple[str, int, str], ...]:
+    """合并内置通用季名规则与可选 `PEACH_ANIME_SUBSEASONS_FILE` JSON 规则（`[[needle, season_num, label], ...]`）。"""
+    raw_path = os.environ.get("PEACH_ANIME_SUBSEASONS_FILE", "").strip()
+    custom: list[tuple[str, int, str]] = []
+    if raw_path:
+        try:
+            data = json.loads(Path(raw_path).read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, (list, tuple)) and len(item) == 3:
+                        needle, num, label = item
+                        if isinstance(needle, str) and needle.strip() and isinstance(num, int) and isinstance(label, str):
+                            custom.append((needle.strip().casefold(), num, label.strip()))
+        except (OSError, ValueError):
+            pass
+    return (*custom, *_NAMED_SUBSEASON_RULES) if custom else _NAMED_SUBSEASON_RULES
+
+
 def _season_from_dir(dirname: str) -> tuple[int | None, str]:
     text = (dirname or "").strip()
     if not text:
@@ -227,7 +245,7 @@ def _season_from_dir(dirname: str) -> tuple[int | None, str]:
         num = int(next(g for g in match.groups() if g))
         return (0, "SP / 特典") if num == 0 else (num, f"第 {num} 季")
     low = _clean_title(text).casefold()
-    for needle, num, label in _NAMED_SUBSEASON_RULES:
+    for needle, num, label in _load_named_subseason_rules():
         if needle in low:
             return num, label
     return None, ""

@@ -357,6 +357,22 @@ def test_m4a_fansub_parser_and_exclusions(monkeypatch, tmp_path):
     assert anime_series.parse_anime_episode(r"R:\views\anime\shorts_pack\creatorA\pack_01.mp4") is None
     assert anime_series.parse_anime_episode(r"R:\views\series\【合集】精选片段剪辑收藏版\001.mp4") is None
 
+    # 8. 自定义子季命名规则文件（PEACH_ANIME_SUBSEASONS_FILE）
+    subseasons_file = tmp_path / "subseasons.json"
+    subseasons_file.write_text(
+        json.dumps([
+            ["star saga chapter ii", 2, "第 2 季 · Chapter II"],
+            ["star saga", 1, "第 1 季 · Chapter I"],
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PEACH_ANIME_SUBSEASONS_FILE", str(subseasons_file))
+    c1 = anime_series.parse_anime_episode(r"R:\views\series\Star Saga\Star Saga [1080p]\Star Saga [01].mkv")
+    c2 = anime_series.parse_anime_episode(r"R:\views\series\Star Saga\Star Saga Chapter II [1080p]\Star Saga Chapter II [01].mkv")
+    assert c1 and c2 and c1.series_key == c2.series_key
+    assert (c1.season_number, c1.season_title) == (1, "第 1 季 · Chapter I")
+    assert (c2.season_number, c2.season_title) == (2, "第 2 季 · Chapter II")
+
 
 def test_m4a_sync_and_next_episode_skips_sp(monkeypatch, tmp_path):
     aliases_file = tmp_path / "aliases.json"
