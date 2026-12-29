@@ -54,7 +54,7 @@ export function CatalogGridPage(props: CatalogGridProps) {
   if (props.mode === 'items') return <ItemsGrid {...props} />;
   const key = props.mode === 'entity'
     ? `entity:${props.entityKey || ''}:${props.revision}`
-    : `catalog:${catalogParams(props.filters || {}, !!props.excludeVertical)}:${props.batchSize || 60}:${props.revision}`;
+    : `catalog:${catalogParams(props.filters || {}, !!props.excludeVertical, props.library)}:${props.batchSize || 60}:${props.revision}`;
   if (view === 'list' && !props.wall) return <CatalogListPage key={key} {...props} position={position} setPosition={setPosition} />;
   const scope = props.mode === 'entity' ? 'entity' : `catalog:${!!props.wall}`;
   const encoded = position.filters.column_filters;
@@ -157,14 +157,14 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
   });
   usePlaybackProgress();
   const progressive = !entity && !trash && !props.wall;
-  const summaryParams = catalogParams(props.filters || {}, !!props.excludeVertical);
+  const summaryParams = catalogParams(props.filters || {}, !!props.excludeVertical, props.library);
   const restoredSummary = useMemo(
     () => (props.restoreNavigation ? latestCatalogSummary(summaryParams, props.revision || 0) : undefined),
     [summaryParams, props.revision, props.restoreNavigation],
   );
   const summary = useQuery({
     queryKey: ['catalog-summary', summaryParams, props.revision || 0],
-    queryFn: ({ signal }) => catalogSummary(summaryParams, signal),
+    queryFn: ({ signal }) => catalogSummary(summaryParams, signal, props.library),
     initialData: restoredSummary,
     staleTime: props.restoreNavigation && restoredSummary ? Infinity : 0,
     enabled: progressive && !!result.data,
@@ -247,7 +247,7 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
   const content = () => {
     if (wallAvailable && props.wall) return <VideoWall
       key={finiteWall ? 'finite' : 'explore'}
-      sessionKey={entity ? `entity:${props.entityKey || ''}` : `catalog:${catalogParams(props.filters || {}, !!props.excludeVertical)}`}
+      sessionKey={entity ? `entity:${props.entityKey || ''}` : `catalog:${catalogParams(props.filters || {}, !!props.excludeVertical, props.library)}`}
       items={wallPool} finite={finiteWall} hasMore={!!result.hasNextPage} busy={result.isFetchingNextPage}
       loading={result.isPending || (!result.data && result.isFetching)}
       error={!result.data && !result.isPending ? requestErrorMessage(result.error) : ''}
@@ -283,22 +283,14 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     );
   };
 
-  const reactiveLib = useSyncExternalStore(subscribeLibrary, currentLibraryId);
-  const activeLib = props.filters?.library || reactiveLib;
-  const [libraries, setLibraries] = useState<readonly LibraryRow[] | null>(() => publishedLibraries());
-  useEffect(() => {
-    setLibraries(publishedLibraries());
-    return onLibraries(rows => setLibraries(rows));
-  }, []);
-  const activeLibraryRow = activeLib ? libraries?.find(row => row.id === activeLib) ?? null : null;
-  const showSeriesBanner = !entity && !trash && !props.wall && !props.filters?.q && !props.filters?.folder
-    && props.filters?.browse !== 'folders' && Boolean(activeLibraryRow && (activeLibraryRow.series_count ?? 0) > 0);
+  const showSeriesBannerSlot = !entity && !trash && !props.wall && !props.filters?.q && !props.filters?.folder
+    && props.filters?.browse !== 'folders';
 
   return (
     <div ref={body} data-media-body="" aria-busy={result.isFetching && !result.isFetchingNextPage}>
-      {showSeriesBanner && activeLibraryRow ? (
-        <LibrarySeriesBanner
-          library={activeLibraryRow}
+      {showSeriesBannerSlot ? (
+        <CatalogSeriesBannerSlot
+          library={props.filters?.library ?? props.library}
           onOpen={(libraryId) => props.actions.openShows?.(libraryId)}
         />
       ) : null}
@@ -309,6 +301,26 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
       </SkeletonContent>}
     </div>
   );
+}
+
+/** 独立子组件承接媒体库列表订阅，避免 `GridBody` 在 `setCurrentLibrary()` 瞬间用旧 `seed` 提前重绘。 */
+function CatalogSeriesBannerSlot({
+  library,
+  onOpen,
+}: {
+  library?: string;
+  onOpen(libraryId: string): void;
+}) {
+  const reactiveLib = useSyncExternalStore(subscribeLibrary, currentLibraryId);
+  const activeLib = library !== undefined ? library : reactiveLib;
+  const [libraries, setLibraries] = useState<readonly LibraryRow[] | null>(() => publishedLibraries());
+  useEffect(() => {
+    setLibraries(publishedLibraries());
+    return onLibraries(rows => setLibraries(rows));
+  }, []);
+  const activeLibraryRow = activeLib ? libraries?.find(row => row.id === activeLib) ?? null : null;
+  if (!activeLibraryRow || (activeLibraryRow.series_count ?? 0) <= 0) return null;
+  return <LibrarySeriesBanner library={activeLibraryRow} onOpen={onOpen} />;
 }
 
 /** 续页。目录是一颗滚到附近就自己取的哨兵，资料页是一枚「载入更多」键，两者判据相同。
@@ -392,11 +404,11 @@ function useShortsStrips(
 ): ShortsCut[] {
   type Saved = { cuts: ShortsCut[]; offset: number; handled: number; exhausted?: boolean };
   const limit = props.shortsLimit || SHORTS_BATCH;
-  const activeLib = props.filters?.library || currentLibraryId();
+  const activeLib = props.filters?.library ?? (props.library !== undefined ? props.library : currentLibraryId());
   const filterLoc = props.filters?.loc || '';
   const filterThumb = props.filters?.thumb || '';
   const portraitGen = useSyncExternalStore(subscribePortraitCache, portraitCacheVersion);
-  const cacheKey = ['catalog-short-layout', catalogParams(props.filters || {}, !!props.excludeVertical), limit];
+  const cacheKey = ['catalog-short-layout', catalogParams(props.filters || {}, !!props.excludeVertical, props.library), limit];
   const stamp = `${cacheKey[1]}:${limit}:${props.revision}`;
   const create = () => {
     const saved = props.restoreNavigation ? queryClient.getQueryData<Saved>(cacheKey) : undefined;
@@ -443,6 +455,7 @@ function useShortsStrips(
   useEffect(() => {
     const pages = data?.pages.length || 0;
     if (!props.shorts || own.exhausted || own.inFlight || own.handled >= pages) return;
+    if (props.library !== undefined && props.library !== currentLibraryId()) return;
     const baseUnfiltered = isUnfilteredLibraryShorts(props.filters);
     if (baseUnfiltered && libraryHasPortrait(activeLib, filterLoc, filterThumb) === false) {
       own.exhausted = true;
@@ -456,7 +469,7 @@ function useShortsStrips(
     const controller = new AbortController();
     own.controllers.push(controller);
     const requestOffset = own.offset;
-    apiGet<MediaPage>(`/api/items?${shortsParams(props.filters || {}, requestOffset, limit)}`, controller.signal)
+    apiGet<MediaPage>(`/api/items?${shortsParams(props.filters || {}, requestOffset, limit, props.library)}`, controller.signal)
       .then((strip) => {
         if (run.current !== own || controller.signal.aborted || own.portraitGen !== requestGen) return;
         own.inFlight = false;

@@ -4,7 +4,7 @@ import { shellNavigate } from '@peach/history';
 import { apiGet } from '../../api';
 import { currentLibraryId } from '../../core/library-scope';
 import { t } from '../../i18n';
-import { onLibraries, publishedLibraries, totalSeriesCount, type LibraryRow } from '../../library-catalog';
+import { fetchLibraries, LIBRARIES_QUERY_KEY, onLibraries, publishedLibraries, totalSeriesCount, type LibraryRow } from '../../library-catalog';
 import { queryClient } from '../query';
 import { Icon } from '../settings-panel/icon';
 import './anime-series-wall.css';
@@ -76,9 +76,11 @@ export function fetchAllAnimeSeries(signal?: AbortSignal): Promise<AnimeSeriesLi
   return fetchAnimeSeriesList('', signal);
 }
 
-/** 判定在当前已知媒体库元信息下是否需要请求 `/api/anime/series`。 */
+/** 判定在当前已知媒体库元信息下是否需要请求 `/api/anime/series`。
+ *  当指定了 `library` 且尚未拿到 `/api/libraries` 列表时暂缓请求，等库清单落定后再按 `series_count > 0` 决定，
+ *  避免直达 `/shows?library=<零剧集库>` 时提前发一次多余查询。 */
 export function shouldFetchShows(library: string, libraries: readonly LibraryRow[] | null): boolean {
-  if (!libraries) return true;
+  if (!libraries) return !library;
   if (library) {
     const target = libraries.find(row => row.id === library);
     if (!target) return false;
@@ -223,9 +225,17 @@ export function ShowsPage({
     return onLibraries(rows => setLibraries(rows));
   }, []);
 
+  const librariesQuery = useQuery({
+    queryKey: LIBRARIES_QUERY_KEY,
+    queryFn: ({ signal }) => fetchLibraries(signal),
+    staleTime: 60_000,
+    enabled: libraries === null,
+  });
+
   const matchedLibrary = selectedLib && libraries
     ? libraries.find(row => row.id === selectedLib) ?? null
     : null;
+  const waitingLibraries = Boolean(selectedLib && libraries === null && !librariesQuery.isError);
   const unknownLibrary = Boolean(selectedLib && libraries !== null && matchedLibrary === null);
   const zeroSeriesLibrary = Boolean(selectedLib && matchedLibrary !== null && (Number(matchedLibrary.series_count) || 0) <= 0);
   const fetchEnabled = shouldFetchShows(selectedLib, libraries);
@@ -341,7 +351,16 @@ export function ShowsPage({
         </div>
       </header>
 
-      {unknownLibrary ? (
+      {waitingLibraries ? (
+        <div data-shows-empty="">{t('catalog:shows.loading')}</div>
+      ) : selectedLib && libraries === null && librariesQuery.isError ? (
+        <div data-shows-empty="">
+          <p>{t('catalog:shows.loadFailed')}</p>
+          <button type="button" data-anime-wall-btn="" onClick={() => void librariesQuery.refetch()}>
+            {t('catalog:shows.retry')}
+          </button>
+        </div>
+      ) : unknownLibrary ? (
         <div data-shows-empty="" data-shows-unknown-library="">
           <p>{t('catalog:shows.unknownLibrary')}</p>
           {canViewAllLibraries ? (

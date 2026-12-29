@@ -1324,7 +1324,21 @@ def cached_list_anime_series(contract, config, *, library: str = "") -> list[dic
     if not skeleton:
         return []
     with contract.read_connection() as connection:
-        return _overlay_watch_progress(connection, skeleton)
+        rows = _overlay_watch_progress(connection, skeleton)
+        poster_ids = [int(item["poster_asset_id"]) for item in rows if item.get("poster_asset_id")]
+        snap_map: dict[int, str | None] = {}
+        if poster_ids:
+            marks = ",".join("?" * len(poster_ids))
+            for aid, sp in connection.execute(
+                f"SELECT id, snapshot_path FROM asset WHERE id IN ({marks})",
+                poster_ids,
+            ):
+                snap_map[int(aid)] = sp
+    for item in rows:
+        pid = int(item.get("poster_asset_id") or 0)
+        if pid:
+            item["poster_version"] = contract.poster_cell4_version(pid, snap_map.get(pid))
+    return rows
 
 
 def series_counts_by_library(contract, config, libs: list[dict] | None = None) -> dict[str, int]:

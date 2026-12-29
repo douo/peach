@@ -25,7 +25,7 @@ import { DataTableFooter, DataTableSort } from '../components/table-controls';
 import { RetryNote } from '../components/grid-reveal';
 import { LibraryCompletionPrompt, meteredPreviewIds, missingPreviewIds } from '../library-processing/library-completion';
 import { completionRowRemembered, rememberCompletionRow } from '../library-processing/completion-row';
-import { catalogListScope, catalogParams, mergeCatalogColumns } from './catalog-grid';
+import { applyPinnedLibrary, catalogListScope, catalogParams, mergeCatalogColumns } from './catalog-grid';
 import type { CatalogListPosition } from './catalog-list-position';
 import type { Dispatch, SetStateAction } from 'react';
 import type { CatalogGridProps, MediaItem, MediaPage } from './types';
@@ -63,7 +63,7 @@ export function CatalogListPage(props: CatalogGridProps & {
   const tableTop = useRef<HTMLDivElement>(null);
   const filterHost = props.mode === 'entity' ? '#index' : props.filters?.state === 'trash' ? '#trashFilter' : '#catalogFilter';
   const tints = useLibraryTints();
-  const params = catalogParams(props.filters || {}, false);
+  const params = catalogParams(props.filters || {}, false, props.library);
   const scope = catalogListScope(props);
   const { position: state, setPosition: setState } = props;
   const { sorting, pagination, filters } = state;
@@ -79,6 +79,7 @@ export function CatalogListPage(props: CatalogGridProps & {
       const options = { limit: pagination.pageSize, sort: sort?.id, dir: sort ? sort.desc ? 'desc' : 'asc' : undefined, filters };
       if (props.mode === 'entity') return props.fetchPage?.(offset, signal, options) || { items: [], total: 0 };
       const query = new URLSearchParams(params);
+      applyPinnedLibrary(query, props.library);
       for (const [key, value] of Object.entries(filters)) {
         query.set(key, key === 'column_filters' ? mergeCatalogColumns(query.get(key) || undefined, value) : value);
       }
@@ -90,7 +91,9 @@ export function CatalogListPage(props: CatalogGridProps & {
       const page = await apiGet<MediaPage>(`/api/items?${query}`, signal);
       /* 与卡片网格同一判据（`fetchCatalogPage`）：第一页为空、又不是回收站，再问整个馆藏有没有东西，空态据此分「还没有作品」与「没有符合的」。 */
       if (offset || page.items?.length || filters.table_q || props.filters?.state === 'trash') return page;
-      return { ...page, libraryEmpty: (await apiGet<MediaPage>('/api/items?limit=1&thumb=0', signal)).total === 0 };
+      const probe = new URLSearchParams({ limit: '1', thumb: '0' });
+      applyPinnedLibrary(probe, props.library);
+      return { ...page, libraryEmpty: (await apiGet<MediaPage>(`/api/items?${probe}`, signal)).total === 0 };
     },
   });
   const items = result.data?.items || [];

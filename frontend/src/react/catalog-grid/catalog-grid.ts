@@ -36,18 +36,20 @@ export interface GridPage extends MediaPage {
 
 /** 目录的查询串，不含 `limit`／`offset`。`exclude_vertical` 的判据归壳：首页默认列表另有
  *  竖屏带承接竖屏，搜索和显式筛了竖屏的时候不排除。 */
-export function catalogParams(filters: Readonly<Record<string, string>>, excludeVertical: boolean): string {
+export function catalogParams(
+  filters: Readonly<Record<string, string>>, excludeVertical: boolean, libraryOverride?: string,
+): string {
   const params = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
   if (!params.has('library')) {
-    const library = currentLibraryId();
+    const library = libraryOverride !== undefined ? libraryOverride : currentLibraryId();
     if (library) params.set('library', library);
   }
   if (excludeVertical) params.set('exclude_vertical', '1');
   return params.toString();
 }
 
-export function catalogListScope(props: Pick<CatalogGridProps, 'mode' | 'filters' | 'listScope' | 'entityKey' | 'wall'>): string {
-  const params = new URLSearchParams(catalogParams(props.filters || {}, false));
+export function catalogListScope(props: Pick<CatalogGridProps, 'mode' | 'library' | 'filters' | 'listScope' | 'entityKey' | 'wall'>): string {
+  const params = new URLSearchParams(catalogParams(props.filters || {}, false, props.library));
   if (!new URLSearchParams(globalThis.location?.search).has('seed')) params.delete('seed');
   if (props.mode === 'catalog' && !props.wall && props.filters?.state !== 'trash') {
     params.delete('sort');
@@ -75,18 +77,29 @@ export function mergeCatalogColumns(address: string | undefined, local: string):
 export const catalogKey = (params: string, revision: number): QueryKey => ['catalog-grid', 'catalog', params, revision];
 export const entityKey = (key: string, revision: number): QueryKey => ['catalog-grid', 'entity', key, revision];
 
+/** 为出站请求显式写入固定 `library`（含全部媒体库的 `library=` 空值），阻止 `libraryScopedPath` 在切库瞬间注入新库 ID。 */
+export function applyPinnedLibrary(query: URLSearchParams, libraryOverride?: string): void {
+  if (libraryOverride !== undefined && !query.has('library')) {
+    query.set('library', libraryOverride);
+  }
+}
+
 /** 目录的一页。第一页为空、又不是回收站时，再问一次整个馆藏有没有东西。 */
 export async function fetchCatalogPage(
-  params: string, offset: number, batch: number, trash: boolean, signal: AbortSignal, includeTotal = true,
+  params: string, offset: number, batch: number, trash: boolean, signal: AbortSignal,
+  includeTotal = true, libraryOverride?: string,
 ): Promise<GridPage> {
   const query = new URLSearchParams(params);
+  applyPinnedLibrary(query, libraryOverride);
   query.set('limit', String(batch));
   query.set('offset', String(offset));
   if (offset || !includeTotal) query.set('count', '0');
   const page = await apiGet<MediaPage>(`/api/items?${query}`, signal);
   const result: GridPage = { ...page, items: page.items || [], offset, batch };
   if (!offset && !result.items.length && !trash) {
-    const library = await apiGet<MediaPage>('/api/items?limit=1&thumb=0', signal);
+    const probe = new URLSearchParams({ limit: '1', thumb: '0' });
+    applyPinnedLibrary(probe, libraryOverride);
+    const library = await apiGet<MediaPage>(`/api/items?${probe}`, signal);
     result.libraryEmpty = library.total === 0;
   }
   return result;
@@ -116,8 +129,9 @@ export function firstCatalogBatch(maximum: number): number {
   return Math.max(floor, computed);
 }
 
-export function catalogSummary(params: string, signal: AbortSignal): Promise<MediaPage> {
+export function catalogSummary(params: string, signal: AbortSignal, libraryOverride?: string): Promise<MediaPage> {
   const query = new URLSearchParams(params);
+  applyPinnedLibrary(query, libraryOverride);
   query.set('summary_only', '1');
   return apiGet<MediaPage>(`/api/items?${query}`, signal);
 }
@@ -140,14 +154,17 @@ export const nextEntityOffset = (last: GridPage, pages: GridPage[]): number | un
 };
 
 export function catalogQuery(props: CatalogGridProps) {
-  const params = catalogParams(props.filters || {}, !!props.excludeVertical);
+  const params = catalogParams(props.filters || {}, !!props.excludeVertical, props.library);
   const batch = props.batchSize || 60;
   const trash = props.filters?.state === 'trash';
   const progressive = !trash && !props.wall;
   return {
     queryKey: catalogKey(params, props.revision || 0),
     queryFn: ({ pageParam, signal }: { pageParam: number; signal: AbortSignal }) =>
-      fetchCatalogPage(params, pageParam, progressive && !pageParam ? firstCatalogBatch(batch) : batch, trash, signal, !progressive),
+      fetchCatalogPage(
+        params, pageParam, progressive && !pageParam ? firstCatalogBatch(batch) : batch,
+        trash, signal, !progressive, props.library,
+      ),
     initialPageParam: 0,
     getNextPageParam: nextOffset(batch),
   };
@@ -281,8 +298,17 @@ export interface ShortsCut {
 }
 
 /** 竖屏带的查询串：跟着主列表的筛选与排序走，换一批时它也一起换；一条取 `limit` 张。 */
-export function shortsParams(filters: Readonly<Record<string, string>>, offset: number, limit = SHORTS_BATCH): string {
+export function shortsParams(
+  filters: Readonly<Record<string, string>>, offset: number, limit = SHORTS_BATCH, libraryOverride?: string,
+): string {
   const params = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
+  if (!params.has('library')) {
+    if (libraryOverride !== undefined) params.set('library', libraryOverride);
+    else {
+      const library = currentLibraryId();
+      if (library) params.set('library', library);
+    }
+  }
   params.set('orient', PORTRAIT);
   params.set('limit', String(limit));
   params.set('offset', String(offset));

@@ -558,13 +558,28 @@ class PerfAndShowsBackendTests(unittest.TestCase):
                 self.assertEqual(p_raw.headers["cache-control"], "private, no-cache")
                 etag = p_raw.headers["etag"]
 
+                # /api/items 应返回与目录版本一致的 poster_version，供前端拼接 &v= 命中不可变缓存
+                items_resp = client.get("/api/items?limit=10&t=secret")
+                self.assertEqual(items_resp.status_code, 200)
+                item1 = next(x for x in items_resp.json()["items"] if x["id"] == 1)
+                self.assertTrue(item1["has_local_poster"])
+                self.assertTrue(item1.get("poster_version"))
+                p_item_ver = client.get(f"/poster?id=1&c=4&v={item1['poster_version']}&t=secret")
+                self.assertEqual(p_item_ver.status_code, 200)
+                self.assertEqual(p_item_ver.headers["cache-control"], "private, max-age=31536000, immutable")
+
                 # 正常未变动时返回 304
                 p_304 = client.get("/poster?id=1&c=4&t=secret", headers={"If-None-Match": etag})
                 self.assertEqual(p_304.status_code, 304)
 
-                # 1) .rule 失效或源快照被替换后，条件 GET 绝不返回陈旧 304
+                # 1) .rule 失效或源快照被替换后，/api/items 立刻停止通告陈旧 poster_version，且条件 GET 绝不返回陈旧 304
+                initial_poster_ver = item1["poster_version"]
                 rule_file = Path(str(self.poster1) + ".rule")
                 rule_file.write_text('{"rule":"stale-rule"}', encoding="utf-8")
+                stale_items = client.get("/api/items?limit=10&t=secret").json()["items"]
+                stale_item1 = next(x for x in stale_items if x["id"] == 1)
+                self.assertFalse(stale_item1.get("poster_version"))
+
                 new_snap = self.contract.snapshot_root / "1_replaced.jpg"
                 Image.new("RGB", (90, 90), color=(200, 10, 10)).save(new_snap)
                 with sqlite3.connect(self.db_path) as conn:
@@ -580,6 +595,10 @@ class PerfAndShowsBackendTests(unittest.TestCase):
                     p_replaced = client.get("/poster?id=1&c=4&t=secret", headers={"If-None-Match": etag})
                 self.assertEqual(p_replaced.status_code, 200)
                 self.assertNotEqual(p_replaced.headers["etag"], etag)
+                refreshed_items = client.get("/api/items?limit=10&t=secret").json()["items"]
+                refreshed_item1 = next(x for x in refreshed_items if x["id"] == 1)
+                self.assertTrue(refreshed_item1.get("poster_version"))
+                self.assertNotEqual(refreshed_item1["poster_version"], initial_poster_ver)
 
                 # 2) 删除资产后，即使磁盘残留旧海报文件且带匹配 ETag，条件 GET 也必须返回 404（禁止 304 泄露）
                 latest_etag = p_replaced.headers["etag"]

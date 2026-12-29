@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -1122,6 +1123,40 @@ class WebContract:
         except (OSError, ValueError):
             return None
         return avatar_face.focus_hint(data)
+
+    def poster_cell4_version(self, asset_id: int, snapshot_path: str | None = None) -> str:
+        """为已存在且规则/源快照仍有效的 `<id>_4.jpg` 生成版本哈希，供 `/poster?...&v=` 命中不可变缓存。
+
+        仅当海报存在且通过 `artifact_rules.current`（匹配 `LOCAL_POSTERS` 或当前 `snapshot_path` 源快照）时返回版本；
+        否则返回空串，前端回退无 `&v=` 地址走 `private, no-cache` 触发 `/poster` 重抽，绝不把陈旧海报锁进 1 年缓存。"""
+        from . import artifact_rules, upgrade_rules
+
+        destination = self.poster_root / f"{asset_id}_4.jpg"
+        try:
+            dest_stat = destination.stat()
+            rule_stat = Path(f"{destination}.rule").stat()
+        except OSError:
+            return ""
+        source = self.snapshot_file(snapshot_path)
+        valid = artifact_rules.current(destination, upgrade_rules.LOCAL_POSTERS, source_required=True)
+        if not valid and source is not None:
+            valid = artifact_rules.current(destination, source=source)
+        if not valid:
+            return ""
+        snap_token = ""
+        if source is not None:
+            try:
+                snap_stat = source.stat()
+                snap_token = f"{source}:{snap_stat.st_mtime_ns}:{snap_stat.st_size}:{snap_stat.st_ino}"
+            except OSError:
+                snap_token = ""
+        raw = (
+            f"{upgrade_rules.PREVIEWS}|{upgrade_rules.LOCAL_POSTERS}|"
+            f"{dest_stat.st_mtime_ns}:{dest_stat.st_size}:{dest_stat.st_ino}|"
+            f"{rule_stat.st_mtime_ns}:{rule_stat.st_size}|"
+            f"{snap_token}"
+        )
+        return hashlib.blake2b(raw.encode("utf-8"), digest_size=8).hexdigest()
 
     def poster_cell4_versions(self) -> dict[int, str]:
         """海报缓存目录中已存在的 `*_4.jpg` 资产 ID -> 文件修改时间版本映射，按目录 mtime 缓存。"""

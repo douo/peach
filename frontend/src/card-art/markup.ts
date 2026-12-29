@@ -239,6 +239,7 @@ export interface CoverItem {
   cover_version?: string;
   has_thumb?: boolean;
   has_local_poster?: boolean;
+  poster_version?: string;
   cover_frame?: { cx?: number | null; cy?: number | null; layout?: string; front?: boolean } | null;
   poster_box?: { x0?: number; y0?: number; x1?: number; y1?: number; px?: number[]; method?: string } | null;
   [field: string]: unknown;
@@ -283,13 +284,19 @@ export interface Artwork {
 
 const NO_ARTWORK: Artwork = { kind: '', html: '' };
 
+/** 作品本地第 4 格海报 URL；带 `poster_version` 时拼入 `&v=` 命中后端长期不可变缓存。 */
+export function posterCellUrl(item: Pick<CoverItem, 'id' | 'poster_version'>): string {
+  const base = `/poster?id=${item.id}&c=4`;
+  return item.poster_version ? `${base}&v=${encodeURIComponent(item.poster_version)}` : base;
+}
+
 /** 番号作品的封面：按「JAV 默认封面」取官方封套或预览图，两种来源都挂在元素上，
  *  设置一换 `syncJavImages` 原地换图。取景数据跟着元素走，从预览图切回封面时还找得到框。 */
 export function javArtwork(item: CoverItem, layout: 'big' | 'small', eager: boolean, javImage: unknown): Artwork {
   const kind = javImageKind(item, javImage);
   if (!kind) return NO_ARTWORK;
   const cover = item.has_cover && item.code ? cardCoverUrl(item) : '';
-  const thumb = item.has_thumb || item.has_local_poster ? `/poster?id=${item.id}&c=4` : '';
+  const thumb = item.has_thumb || item.has_local_poster ? posterCellUrl(item) : '';
   const coverMarkup = coverImage(item, layout, eager);
   const frame = (coverMarkup.match(/ data-(?:c[xy]|posterbox)="[^"]*"/g) || []).join('');
   const image = kind === 'cover'
@@ -328,7 +335,7 @@ export function mixFace(item: CoverItem, size: 'big' | 'small', eager: boolean, 
  *  封面：封面是整部作品的宣传图，多是横图，和这一卷竖屏视频不是同一个画面。 */
 export function frameArtwork(item: CoverItem, eager: boolean): Artwork {
   if (!item.has_thumb && !item.has_local_poster) return NO_ARTWORK;
-  return { kind: 'thumb', html: `<img class="poster" src="/poster?id=${item.id}&c=4" width="640" height="360" alt="" loading="${eager ? 'eager' : 'lazy'}" decoding="async">` };
+  return { kind: 'thumb', html: `<img class="poster" src="${esc(posterCellUrl(item))}" width="640" height="360" alt="" loading="${eager ? 'eager' : 'lazy'}" decoding="async">` };
 }
 
 /** 播放队列一行的小图：Mix 画面按小图取，没有可用的图就写「无预览」占住那一格。 */
@@ -341,7 +348,7 @@ export function queueThumbHtml(item: CoverItem, javImage: unknown): string {
    官方封套或预览图；其它媒体退到本地预览格。返回空串表示这条没有可用的本地图，
    播放器照旧从黑场开始。 */
 export function detailPosterUrl(item: CoverItem, javImage: unknown): string {
-  const thumb = item.has_thumb || item.has_local_poster ? `/poster?id=${item.id}&c=4` : '';
+  const thumb = item.has_thumb || item.has_local_poster ? posterCellUrl(item) : '';
   if (!item.is_jav) return item.has_cover && item.cover_key ? coverUrl(item) : thumb;
   return javImageKind(item, javImage) === 'cover'
     ? coverUrl(item) : thumb;

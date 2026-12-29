@@ -689,10 +689,16 @@ def attach_catalog_list_fields(contract: WebContract, rows: list[dict], *, assig
         return
     attach_catalog_card_identity(contract, rows)
     sources = dict(_download_source_names(contract))
+    poster_ids = contract.poster_cell4_ids()
     for r in rows:
         r["cost"] = cost_for(r['location'], r.get('path'))
         r["has_thumb"] = contract.has_snapshot(r["snapshot_path"])
-        r['has_local_poster'] = (contract.poster_root / f"{r['id']}_4.jpg").is_file()
+        has_local = r["id"] in poster_ids
+        r['has_local_poster'] = has_local
+        if has_local:
+            pv = contract.poster_cell4_version(r["id"], r["snapshot_path"])
+            if pv:
+                r['poster_version'] = pv
         attach_artwork_fields(contract, r)
         # 卡片上的出镜者称谓、规范番号、版本徽章与详情页使用同一份投影。
         attach_jav_display_fields(r, r.get("tags", ()), r.pop("_entity_kinds", ()),
@@ -1461,7 +1467,12 @@ def q_item(contract: WebContract, aid):
         d["studio"] = d["entities"]["studio"][0]
     d["cost"] = cost_for(d['location'], d.get('path'))
     d["has_thumb"] = contract.has_snapshot(d["snapshot_path"])
-    d['has_local_poster'] = (contract.poster_root / f"{d['id']}_4.jpg").is_file()
+    has_local = d["id"] in contract.poster_cell4_ids()
+    d['has_local_poster'] = has_local
+    if has_local:
+        pv = contract.poster_cell4_version(d["id"], d["snapshot_path"])
+        if pv:
+            d['poster_version'] = pv
     attach_artwork_fields(contract, d)
     d['network_playback_only'] = _network_playback_only(d['path'])
     # 编辑资料的封面区要知道现在这张是不是用户换上的（ADR-0165）。
@@ -1635,10 +1646,16 @@ def _q_related_uncached(contract: WebContract, aid, limit=24):
             related_tags.setdefault(asset_id, []).append(tag)
         _name_shared_tags(contract, aid, picked, related_tags)
     sources = dict(_download_source_names(contract))
+    poster_ids = contract.poster_cell4_ids()
     for d in picked:
         d["cost"] = cost_for(d['location'], d.get('path'))
         d["has_thumb"] = contract.has_snapshot(d["snapshot_path"])
-        d['has_local_poster'] = (contract.poster_root / f"{d['id']}_4.jpg").is_file()
+        has_local = d["id"] in poster_ids
+        d['has_local_poster'] = has_local
+        if has_local:
+            pv = contract.poster_cell4_version(d["id"], d["snapshot_path"])
+            if pv:
+                d['poster_version'] = pv
         attach_artwork_fields(contract, d)
         attach_jav_display_fields(
             d, related_tags.get(d["id"], ()), d.pop("_entity_kinds", ()),

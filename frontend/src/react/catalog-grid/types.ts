@@ -38,6 +38,8 @@ export interface MediaItem {
   cover_version?: string;
   has_thumb?: boolean;
   has_local_poster?: boolean;
+  /** 本地第 4 格海报缓存版本，拼进 `/poster?...&v=` 命中不可变缓存。 */
+  poster_version?: string;
   follow_thumb_url?: string;
   follow_item_id?: number | null;
   follow_tags?: string[];
@@ -151,6 +153,8 @@ export interface CatalogGridProps {
   settled?(revision: number): void;
 
   /* catalog 模式 */
+  /** 与 `filters` 原子绑定的媒体库 ID，避免切库过渡渲染期间用旧 `seed` 混拼新库发起幽灵请求。 */
+  library?: string;
   filters?: Readonly<Record<string, string>>;
   /** 列头筛选的实体范围，与作品请求共用同一组筛选。 */
   facetScope?: Readonly<Record<string, string>>;

@@ -16,12 +16,14 @@ import { LibraryMenu } from '../../src/react/sidebar/sidebar-chrome';
 import { configureSidebar, SidebarSurface } from '../../src/react/sidebar/sidebar-island';
 import type { SidebarChrome, SidebarHost } from '../../src/react/sidebar/sidebar-api';
 import {
-  LibrarySeriesBanner, ShowsPage, prefetchShows, seriesBannerCopy, seriesWatchStatus, type AnimeSeriesSummary,
+  LibrarySeriesBanner, ShowsPage, prefetchShows, seriesBannerCopy, seriesWatchStatus, shouldFetchShows, type AnimeSeriesSummary,
 } from '../../src/react/anime-series/anime-series-wall';
+import { posterCellUrl } from '../../src/card-art/markup';
 import { CatalogGridPage } from '../../src/react/catalog-grid/catalog-grid-page';
 import {
-  MIN_FIRST_CATALOG_BATCH, catalogParams, firstCatalogBatch,
+  MIN_FIRST_CATALOG_BATCH, applyPinnedLibrary, catalogParams, firstCatalogBatch, shortsParams,
 } from '../../src/react/catalog-grid/catalog-grid';
+import { libraryScopedPath } from '../../src/core/library-scope';
 import type { CatalogGridProps, MediaCardActions, MediaCardHelpers, MediaCardLayout } from '../../src/react/catalog-grid/types';
 import { fetchFeedNew, prefetchFeedNew } from '../../src/react/feed-new/feed-new';
 import { isFeedNewPath } from '../../src/application/feed.js';
@@ -659,5 +661,29 @@ describe('侧栏导航、轻量提示条、共享库刷新与纯净番组/剧集
       expect(stats.querySelectorAll('[data-anime-wall-card]')).toHaveLength(3);
     });
     await mounted.unmount();
+  });
+
+  it('切库期间 pinned library 隔离旧 seed 与新库（含全部媒体库出站防注入），且版本化海报与直达零剧集 /shows 守卫生效', () => {
+    setCurrentLibrary('lib-drama');
+    // 即使全局 currentLibraryId() 已切到 lib-drama，pinned library 仍保持旧快照口径，绝不拼出混血查询
+    expect(catalogParams({ seed: '11111', sort: 'seed' }, true, 'lib-anime'))
+      .toContain('library=lib-anime');
+    expect(catalogParams({ seed: '11111', sort: 'seed' }, true, ''))
+      .not.toContain('library=');
+    // 出站请求对全部媒体库（''）显式带 `library=`，阻止 libraryScopedPath 注入新会话库 ID
+    const allLibQuery = new URLSearchParams(catalogParams({ seed: '11111', sort: 'seed' }, true, ''));
+    applyPinnedLibrary(allLibQuery, '');
+    expect(libraryScopedPath(`/api/items?${allLibQuery}`)).toContain('library=');
+    expect(libraryScopedPath(`/api/items?${allLibQuery}`)).not.toContain('lib-drama');
+    const allLibShorts = shortsParams({ seed: '11111', sort: 'seed' }, 0, 18, '');
+    expect(libraryScopedPath(`/api/items?${allLibShorts}`)).not.toContain('lib-drama');
+    // 海报版本化 URL
+    expect(posterCellUrl({ id: 77, poster_version: 'abc123' })).toBe('/poster?id=77&c=4&v=abc123');
+    expect(posterCellUrl({ id: 77 })).toBe('/poster?id=77&c=4');
+    // 冷启动未拿到 libraries 列表前：指定 ?library= 时暂缓请求 /api/anime/series，全库 /shows 仍并行拉取
+    expect(shouldFetchShows('lib-clips', null)).toBe(false);
+    expect(shouldFetchShows('', null)).toBe(true);
+    expect(shouldFetchShows('lib-anime', SAMPLE_LIBRARIES)).toBe(true);
+    expect(shouldFetchShows('lib-clips', SAMPLE_LIBRARIES)).toBe(false);
   });
 });

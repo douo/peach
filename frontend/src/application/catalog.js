@@ -335,9 +335,12 @@ export function catalogFilterActions(){
        页号跟着这一份名单走，`buildBars` 换名单时从头数起。两排翻到同一页时由 `fetchTopsPage` 共用一次请求。 */
     moreTops:async kind=>{
       const pages=catalogState.catalogTopsPages;if(!pages)return [];
+      // 仅在无 state 过滤的首页口径短路；带 state 时 `loadTops` 可能在页空时回退全库口径，保留续页。
+      if(pages.hasMore && !pages.hasMore[kind] && !pages.hasState)return [];
       const page=pages[kind]+1;
       const rows=(await fetchTopsPage(catalogState.topsQueryParams(pages.context,page).toString()))[kind]||[];
       pages[kind]=page;
+      if(pages.hasMore)pages.hasMore[kind]=rows.length>=60;
       return kind==='performers'?rows.map(tierPerformer):rows.map(tierStudio);
     },
     emptyTrash:()=>{emptyTrash()},
@@ -414,7 +417,11 @@ export async function buildBars(){
     catalogState.topsRendered=topsSig;
     rememberRepresentatives(topsEarly.performers);
     rememberRepresentatives(topsEarly.studios);
-    catalogState.catalogTopsPages={context,performers:0,studios:0};
+    catalogState.catalogTopsPages={
+      context,performers:0,studios:0,
+      hasState:Boolean(context.type==='home'&&state.state),
+      hasMore:{performers:(topsEarly.performers||[]).length>=60,studios:(topsEarly.studios||[]).length>=60},
+    };
     paintCatalogFilter({
       tiers:{key:String(requestSeq),performers:topsEarly.performers.map(tierPerformer),studios:topsEarly.studios.map(tierStudio)},
       tiersPending:false,
@@ -476,7 +483,11 @@ export async function buildBars(){
     catalogState.topsRendered=signature+'\n'+JSON.stringify(tops);
     rememberRepresentatives(tops.performers);
     rememberRepresentatives(tops.studios);
-    catalogState.catalogTopsPages={context,performers:0,studios:0};
+    catalogState.catalogTopsPages={
+      context,performers:0,studios:0,
+      hasState:Boolean(context.type==='home'&&state.state),
+      hasMore:{performers:(tops.performers||[]).length>=60,studios:(tops.studios||[]).length>=60},
+    };
     filterPatch.tiers={key:String(requestSeq),performers:tops.performers.map(tierPerformer),studios:tops.studios.map(tierStudio)};
   }
   paintCatalogFilter(filterPatch);
@@ -629,7 +640,7 @@ export function catalogGridProps(){
   const reuseLibraryCache=catalogState.reuseLibraryCacheSeq===peachHistory.navigation.seq;
   if(reuseLibraryCache)catalogState.reuseLibraryCacheSeq=-1;
   return {
-    mode:'catalog',helpers:catalogState.gridHelpers,actions:catalogState.gridActions,layout:catalogGridLayout(),
+    mode:'catalog',library:currentLibraryId(),helpers:catalogState.gridHelpers,actions:catalogState.gridActions,layout:catalogGridLayout(),
     wall:path==='/wall',
     restoreNavigation:restoringPage()||reuseLibraryCache,
     selectMode,selected:new Set(selected),seekSeconds:preferencesState.appSettings.seekSeconds,revision:catalogState.controller.revision,
